@@ -1,0 +1,17 @@
+# Template for a CLI that has no ACP mode. The hub runs it in a ConPTY
+# (Windows) and streams bytes as hub envelopes {"t":"pty","seq":N,"data":"<base64>"}.
+# Copy to %APPDATA%\AgentLink\agents\<id>.toml and replace the command.
+# cmd.exe is the acceptance probe on Windows; it is not installed as a default agent.
+
+id = "example-cli"
+display_name = "Example CLI (PTY)"
+protocol = "pty"
+detect.commands = ["cmd.exe"]
+detect.version_args = ["/c", "ver"]
+launch.command = "cmd.exe"
+launch.args = []
+launch.env = {}
+launch.cwd = "project"
+status = "stable"
+install.hint = ""
+permissions.default = "ask"

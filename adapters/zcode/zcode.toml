@@ -1,0 +1,36 @@
+# Zcode (Z.ai) via the community zcode-acp bridge.
+# Experimental. A native translator for Zcode's private NDJSON protocol is a later item;
+# this manifest only launches the bridge, which speaks ACP on stdio.
+#
+# Verified 2026-11-29 against https://github.com/william0wang/zcode-acp (public, not a fork):
+# - License: Apache-2.0 (LICENSE file and GitHub license API).
+# - npm package: zcode-acp-server. package.json on main: version 0.97.0, engines.node >= 22.
+# - Bins: `zcode-acp` and `zcode-acp-server` both point at dist/cli.js.
+# - Install command, copied from the README: npm install -g zcode-acp-server
+# - stdio ACP server: `zcode-acp server`, or the `zcode-acp-server` bin with no args.
+#   Bare `zcode-acp` is the interactive TUI when stdin/stdout are a TTY
+#   (src/cli.ts, resolveInvocation). The hub must pass `server`.
+# - The bridge launches `zcode app-server --stdio` itself. We do not speak that protocol.
+# - Zcode CLI compatibility claimed by the bridge README (not executed here):
+#   full support >= 0.16.0, incompatible < 0.14.8.
+# - registry/zcode-acp/agent.json still says version 0.17.1 while package.json says 0.97.0.
+#   The README install command is unpinned; that mismatch is recorded, not resolved.
+# - A live prompt and permission round-trip against an installed Zcode was NOT run.
+#   Treat the bridge integration as unverified on a real Windows PC.
+#
+# Login (offered, never run by itself): `zcode-acp setup --provider zai`
+# writes ~/.zcode/v2/acp-accounts.json via a hidden prompt. Desktop credentials
+# live at ~/.zcode/v2/config.json. This crate only checks that the file exists.
+
+id = "zcode"
+display_name = "Zcode"
+protocol = "acp"
+detect.commands = ["zcode-acp", "zcode-acp-server", "zcode"]
+detect.version_args = ["--version"]
+launch.command = "zcode-acp"
+launch.args = ["server"]
+launch.env = {}
+launch.cwd = "project"
+status = "experimental"
+install.hint = "npm install -g zcode-acp-server"
+permissions.default = "ask"
