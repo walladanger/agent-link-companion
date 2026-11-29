@@ -1,0 +1,39 @@
+[package]
+name = "agentlink-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Config, paths, logging, and the admin pipe for agentlink-hub"
+publish = false
+
+[dependencies]
+agentlink-protocol = { path = "../agentlink-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+axum = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+toml = "0.9"
+toml_edit = "0.23"
+rusqlite = { version = "0.37", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+fs4 = "0.13"
+regex = "1"
+sha2 = "0.10"
+hostname = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
