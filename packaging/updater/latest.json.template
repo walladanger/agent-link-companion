@@ -1,0 +1,11 @@
+{
+  "version": "__VERSION__",
+  "notes": "Unsigned build. Do not publish this file as the updater endpoint.",
+  "pub_date": "__PUB_DATE__",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "",
+      "url": "__URL__"
+    }
+  }
+}

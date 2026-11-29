@@ -1,0 +1,17 @@
+# TEMPLATE. Not a winget-pkgs submission.
+# winget accepts unsigned installers; validation can be slower.
+# Submit only after the first SignPath-signed release, and set Publisher
+# in the locale manifest to "SignPath Foundation" so it matches Authenticode.
+PackageIdentifier: AgentLink.AgentLinkCompanion
+PackageVersion: __VERSION__
+InstallerType: nullsoft
+Scope: user
+Installers:
+  - Architecture: x64
+    InstallerUrl: __URL__
+    InstallerSha256: __SHA256__
+    InstallerSwitches:
+      Silent: /S
+      SilentWithProgress: /S
+ManifestType: installer
+ManifestVersion: 1.9.0

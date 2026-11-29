@@ -1,0 +1,19 @@
+# TEMPLATE. Not a winget-pkgs submission.
+# Publisher below is for unsigned builds. After SignPath, change it to
+# "SignPath Foundation" before opening the winget-pkgs pull request.
+PackageIdentifier: AgentLink.AgentLinkCompanion
+PackageVersion: __VERSION__
+PackageLocale: en-US
+Publisher: Agent Link Companion contributors
+PublisherUrl: https://github.com/walladanger/agent-link-companion
+PublisherSupportUrl: https://github.com/walladanger/agent-link-companion/issues
+PackageName: Agent Link Companion
+PackageUrl: https://github.com/walladanger/agent-link-companion
+License: MIT
+ShortDescription: Windows tray companion for the Agent Link phone app
+Description: |-
+  Per-user installer for Agent Link Companion. Sets up the PC side of the
+  Agent Link phone app: local hub, agents, and remote access. Logs and
+  config stay on uninstall unless the user asks to remove them.
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

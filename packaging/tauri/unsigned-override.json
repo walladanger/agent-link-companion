@@ -1,0 +1,22 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "createUpdaterArtifacts": false,
+    "publisher": "Agent Link Companion contributors",
+    "copyright": "Copyright (c) Agent Link Companion contributors",
+    "shortDescription": "Windows companion for the Agent Link phone app",
+    "longDescription": "Detects, installs and repairs the PC side of Agent Link. Per-user install. Updates are confirmed by the user and are not offered for unsigned builds.",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English"],
+        "displayLanguageSelector": false,
+        "installerHooks": "../../../installer/nsis/hooks.nsh"
+      },
+      "wix": {
+        "language": "en-US"
+      }
+    }
+  }
+}

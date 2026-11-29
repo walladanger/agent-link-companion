@@ -1,0 +1,21 @@
+hub listening on 127.0.0.1:18765 protocol=1
+session started with token alk_test_SECRET123 in the message
+Authorization: Bearer alk_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+authorization=Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCD
+using sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD for the call
+google key AIzaSyA1234567890abcdefghijklmnopqrstuv
+gh token ghp_1234567890abcdefghijklmnopqrstuvwxyz
+fine grained github_pat_11AAAAAAA0123456789abcdefghijklmnop
+slack xoxb-123456789012-123456789012-abcdefghijklmnopqrstuvwx
+aws AKIAIOSFODNN7EXAMPLE
+redeem hcode=AbCdEfGhIjKlMnOpQrStUvWxY12 now
+opencodemobile://connect?v=1&type=opencode&code=AbCdEfGhIjKlMnOpQrStUvWxY12&hcode=AbCdEfGhIjKlMnOpQrStUvWxY12
+https://opencode.example.com/auth/connect/AbCdEfGhIjKlMnOpQrStUvWxY12
+CF-Access-Client-Secret: cfsecret_supersecretvalue123456
+CF-Access-Client-Id: cfid_identifiervalue1234567890
+{"token":"alk_test_SECRET123","api_key":"sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD","hcode":"AbCdEfGhIjKlMnOpQrStUvWxY12"}
+{"t":"acp","seq":7,"msg":{"method":"session/prompt","params":{"text":"alk_test_SECRET123"}}}
+-----BEGIN PRIVATE KEY-----
+MIIEsecret
+-----END PRIVATE KEY-----
+runtime exited code=0
