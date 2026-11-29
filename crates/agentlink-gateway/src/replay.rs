@@ -1,0 +1,319 @@
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+
+/// One hub -> phone envelope. `seq` is also embedded in `body`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SequencedFrame {
+    pub seq: u64,
+    pub body: Value,
+}
+
+#[derive(Debug)]
+enum OutKind {
+    Acp(Value),
+    State(Value),
+    Pty(String),
+    Exit(i32),
+}
+
+pub struct ReplayBuffer {
+    mem: VecDeque<Stored>,
+    mem_bytes: usize,
+    max_frames: usize,
+    max_bytes: usize,
+    next_seq: u64,
+    acked: u64,
+    spill_path: PathBuf,
+    spill: Option<File>,
+    spill_index: Vec<SpillRec>,
+    spill_start: usize,
+}
+
+struct Stored {
+    seq: u64,
+    body: Value,
+    bytes: usize,
+}
+
+struct SpillRec {
+    seq: u64,
+    offset: u64,
+    len: u32,
+}
+
+impl ReplayBuffer {
+    pub fn open(path: PathBuf, max_frames: usize, max_bytes: usize) -> Self {
+        Self {
+            mem: VecDeque::new(),
+            mem_bytes: 0,
+            max_frames: max_frames.max(1),
+            max_bytes: max_bytes.max(1),
+            next_seq: 1,
+            acked: 0,
+            spill_path: path,
+            spill: None,
+            spill_index: Vec::new(),
+            spill_start: 0,
+        }
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    #[allow(dead_code)]
+    pub fn spilled_len(&self) -> usize {
+        self.spill_index.len().saturating_sub(self.spill_start)
+    }
+
+    pub fn push_acp(&mut self, msg: Value) -> SequencedFrame {
+        self.append(OutKind::Acp(msg))
+    }
+
+    pub fn push_state(&mut self, state: impl Into<Value>) -> SequencedFrame {
+        self.append(OutKind::State(state.into()))
+    }
+
+    /// Phone PTY bytes (WP-07) use the same sequenced buffer as ACP frames.
+    #[allow(dead_code)]
+    pub fn push_pty(&mut self, data: String) -> SequencedFrame {
+        self.append(OutKind::Pty(data))
+    }
+
+    pub fn push_exit(&mut self, code: i32) -> SequencedFrame {
+        self.append(OutKind::Exit(code))
+    }
+
+    pub fn ack(&mut self, seq: u64) {
+        if seq <= self.acked {
+            return;
+        }
+        let seq = seq.min(self.last_seq());
+        self.acked = seq;
+        while self.mem.front().is_some_and(|f| f.seq <= seq) {
+            if let Some(frame) = self.mem.pop_front() {
+                self.mem_bytes = self.mem_bytes.saturating_sub(frame.bytes);
+            }
+        }
+        while self
+            .spill_index
+            .get(self.spill_start)
+            .is_some_and(|rec| rec.seq <= seq)
+        {
+            self.spill_start += 1;
+        }
+        self.maybe_compact();
+    }
+
+    pub fn after(&mut self, after_seq: u64) -> Vec<SequencedFrame> {
+        let mut out = Vec::new();
+        let spilled: Vec<(u64, u64, u32)> = self.spill_index[self.spill_start..]
+            .iter()
+            .filter(|rec| rec.seq > after_seq)
+            .map(|rec| (rec.seq, rec.offset, rec.len))
+            .collect();
+        for (seq, offset, len) in spilled {
+            if let Some(body) = self.read_at(offset, len) {
+                out.push(SequencedFrame { seq, body });
+            }
+        }
+        for frame in &self.mem {
+            if frame.seq > after_seq {
+                out.push(SequencedFrame {
+                    seq: frame.seq,
+                    body: frame.body.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    fn append(&mut self, kind: OutKind) -> SequencedFrame {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let body = match kind {
+            OutKind::Acp(msg) => json!({"t": "acp", "seq": seq, "msg": msg}),
+            OutKind::State(state) => json!({"t": "state", "seq": seq, "state": state}),
+            OutKind::Pty(data) => json!({"t": "pty", "seq": seq, "data": data}),
+            OutKind::Exit(code) => json!({"t": "exit", "seq": seq, "code": code}),
+        };
+        let bytes = serde_json::to_vec(&body).map(|v| v.len()).unwrap_or(0);
+        self.mem.push_back(Stored {
+            seq,
+            body: body.clone(),
+            bytes,
+        });
+        self.mem_bytes = self.mem_bytes.saturating_add(bytes);
+        self.spill_overflow();
+        SequencedFrame { seq, body }
+    }
+
+    fn spill_overflow(&mut self) {
+        while self.mem.len() > self.max_frames || self.mem_bytes > self.max_bytes {
+            let Some(front) = self.mem.pop_front() else {
+                break;
+            };
+            self.mem_bytes = self.mem_bytes.saturating_sub(front.bytes);
+            if !self.write_spill(front) {
+                break;
+            }
+        }
+    }
+
+    fn write_spill(&mut self, frame: Stored) -> bool {
+        if self.ensure_file().is_err() {
+            self.mem_bytes = self.mem_bytes.saturating_add(frame.bytes);
+            self.mem.push_front(frame);
+            return false;
+        }
+        let Some(file) = self.spill.as_mut() else {
+            self.mem_bytes = self.mem_bytes.saturating_add(frame.bytes);
+            self.mem.push_front(frame);
+            return false;
+        };
+        let bytes = serde_json::to_vec(&frame.body).unwrap_or_default();
+        if file.seek(SeekFrom::End(0)).is_err() {
+            self.mem_bytes = self.mem_bytes.saturating_add(frame.bytes);
+            self.mem.push_front(frame);
+            return false;
+        }
+        let offset = file.stream_position().unwrap_or(0);
+        if file.write_all(&bytes).is_err()
+            || file.write_all(b"\n").is_err()
+            || file.flush().is_err()
+        {
+            self.mem_bytes = self.mem_bytes.saturating_add(frame.bytes);
+            self.mem.push_front(frame);
+            return false;
+        }
+        self.spill_index.push(SpillRec {
+            seq: frame.seq,
+            offset,
+            len: bytes.len() as u32,
+        });
+        true
+    }
+
+    fn ensure_file(&mut self) -> std::io::Result<()> {
+        if self.spill.is_some() {
+            return Ok(());
+        }
+        if let Some(parent) = self.spill_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&self.spill_path)?;
+        self.spill = Some(file);
+        Ok(())
+    }
+
+    fn read_at(&mut self, offset: u64, len: u32) -> Option<Value> {
+        let file = self.spill.as_mut()?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0_u8; len as usize];
+        file.read_exact(&mut buf).ok()?;
+        serde_json::from_slice(&buf).ok()
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.spill_start < 64 {
+            return;
+        }
+        let recs: Vec<(u64, u64, u32)> = self.spill_index[self.spill_start..]
+            .iter()
+            .map(|rec| (rec.seq, rec.offset, rec.len))
+            .collect();
+        let live: Vec<Stored> = recs
+            .into_iter()
+            .filter_map(|(seq, offset, len)| {
+                let body = self.read_at(offset, len)?;
+                Some(Stored {
+                    seq,
+                    bytes: len as usize,
+                    body,
+                })
+            })
+            .collect();
+        {
+            let Some(file) = self.spill.as_mut() else {
+                return;
+            };
+            if file.set_len(0).is_err() || file.seek(SeekFrom::Start(0)).is_err() {
+                return;
+            }
+        }
+        self.spill_index.clear();
+        self.spill_start = 0;
+        for frame in live {
+            let _ = self.write_spill(frame);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReplayBuffer;
+    use serde_json::json;
+
+    #[test]
+    fn replays_in_order_and_ack_trims() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buf = ReplayBuffer::open(dir.path().join("r.jsonl"), 100, 1024 * 1024);
+        let a = buf.push_acp(json!({"n": 1}));
+        let b = buf.push_acp(json!({"n": 2}));
+        let c = buf.push_state(json!("ready"));
+        assert_eq!(a.seq, 1);
+        assert_eq!(b.seq, 2);
+        assert_eq!(c.seq, 3);
+        let all = buf.after(0);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].body["msg"]["n"], 1);
+        assert_eq!(all[2].body["state"], "ready");
+        buf.ack(2);
+        let rest = buf.after(0);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].seq, 3);
+        assert!(buf.after(3).is_empty());
+    }
+
+    #[test]
+    fn spills_to_disk_and_replays_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spill.jsonl");
+        let mut buf = ReplayBuffer::open(path.clone(), 3, 20 * 1024 * 1024);
+        for i in 0..10 {
+            buf.push_acp(json!({"n": i}));
+        }
+        assert!(buf.spilled_len() >= 7);
+        assert!(path.exists());
+        let frames = buf.after(0);
+        assert_eq!(frames.len(), 10);
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.seq, (i as u64) + 1);
+            assert_eq!(frame.body["msg"]["n"], i);
+        }
+        buf.ack(4);
+        let frames = buf.after(0);
+        assert!(frames.iter().all(|f| f.seq > 4));
+        assert_eq!(frames.len(), 6);
+    }
+
+    #[test]
+    fn byte_cap_spills() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buf = ReplayBuffer::open(dir.path().join("b.jsonl"), 10_000, 80);
+        for i in 0..6 {
+            buf.push_acp(json!({"n": i, "pad": "xxxxxxxxxxxxxxxx"}));
+        }
+        assert!(buf.spilled_len() > 0);
+        assert_eq!(buf.after(0).len(), 6);
+    }
+}
