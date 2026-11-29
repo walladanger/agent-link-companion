@@ -1,0 +1,31 @@
+[package]
+name = "agentlink-opencode"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "OpenCode detection, pairing, and the combined v1 QR for Agent Link Companion"
+publish = false
+
+[dependencies]
+agentlink-pairing = { path = "../agentlink-pairing" }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["json", "macros"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+qrcode = { version = "0.14", features = ["image"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time", "io-util"] }
+url = "2"
+urlencoding = "2"
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["json", "macros"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rqrr = "0.8"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
+urlencoding = "2"
