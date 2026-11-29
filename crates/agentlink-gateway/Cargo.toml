@@ -1,0 +1,27 @@
+[package]
+name = "agentlink-gateway"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Runtime gateway for Agent Link Companion: phone WebSocket, ACP relay, replay, and the pausable remote listener"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.7.9", features = ["json", "ws"] }
+futures = "0.3"
+# Pins keep the crate building on Rust 1.83. Newer releases of these crates
+# require Rust 1.85+ (edition 2024).
+hyper-util = "=0.1.20"
+deranged = "=0.5.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+time = { version = "=0.3.45", features = ["formatting", "parsing"] }
+tokio = { version = "=1.53.3", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "=1.20.0", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "=3.23.0"
+tokio-tungstenite = { version = "=0.26.2", default-features = false, features = ["connect"] }
