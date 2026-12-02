@@ -1,0 +1,8 @@
+# TEMPLATE. Not a winget-pkgs submission.
+# Fill with packaging/winget/fill-manifest.ps1 after a signed release.
+# PackageIdentifier is a proposal. It is not registered.
+PackageIdentifier: AgentLink.AgentLinkCompanion
+PackageVersion: __VERSION__
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.9.0
