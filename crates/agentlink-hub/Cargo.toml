@@ -1,0 +1,22 @@
+[package]
+name = "agentlink-hub"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Agent Link Companion per-user hub"
+publish = false
+
+[[bin]]
+name = "agentlink-hub"
+path = "src/main.rs"
+
+[dependencies]
+agentlink-core = { path = "../agentlink-core" }
+agentlink-protocol = { path = "../agentlink-protocol" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
