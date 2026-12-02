@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "apps/tray/src-tauri"]
+
 [workspace.package]
 edition = "2021"
 license = "MIT"
