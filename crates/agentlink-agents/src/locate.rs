@@ -42,6 +42,10 @@ pub struct LocatedCommand {
 pub struct LocateContext<'a> {
     pub paths: &'a PathContext,
     pub path_dirs: &'a [PathBuf],
+    /// Ask `where.exe` as a last resort. Set only when `path_dirs` came from
+    /// the process environment; an explicit list (tests, sandboxes) must not
+    /// see host PATH entries.
+    pub search_host_path: bool,
 }
 
 pub fn locate(command: &str, ctx: &LocateContext<'_>) -> Vec<LocatedCommand> {
@@ -86,7 +90,9 @@ pub fn locate(command: &str, ctx: &LocateContext<'_>) -> Vec<LocatedCommand> {
         );
     }
     #[cfg(windows)]
-    push_unique(&mut found, where_exe(command), LocateSource::WhereExe);
+    if ctx.search_host_path {
+        push_unique(&mut found, where_exe(command), LocateSource::WhereExe);
+    }
     found
 }
 
@@ -162,6 +168,7 @@ fn candidate_files(dir: &Path, command: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+#[allow(clippy::needless_bool)]
 fn is_runnable(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -256,6 +263,7 @@ mod tests {
         let ctx = LocateContext {
             paths: &paths,
             path_dirs: &[path_dir],
+            search_host_path: false,
         };
         assert_eq!(locate("gemini", &ctx)[0].source, LocateSource::NpmGlobal);
         assert_eq!(locate("goose", &ctx)[0].source, LocateSource::ScoopShims);
@@ -264,7 +272,7 @@ mod tests {
             LocateSource::LocalPrograms
         );
         assert_eq!(locate("opencode", &ctx)[0].source, LocateSource::Path);
-        assert!(locate("missing-tool", &ctx).is_empty());
+        assert!(locate("agentlink-missing-tool", &ctx).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -290,11 +298,12 @@ mod tests {
         let ctx = LocateContext {
             paths: &paths,
             path_dirs: &[],
+            search_host_path: false,
         };
         let hits = locate("zcode", &ctx);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source, LocateSource::ZcodeInstall);
-        assert!(locate("gemini", &ctx).is_empty());
+        assert!(locate("agentlink-missing-tool", &ctx).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

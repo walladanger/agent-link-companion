@@ -7,17 +7,13 @@ license.workspace = true
 publish = false
 
 [dependencies]
-# Upper bounds stay on the Rust 1.83 compiler this environment has.
-# Newer indexmap/hashbrown releases need edition 2024.
-base64 = "=0.22.1"
-hashbrown = "=0.14.5"
-indexmap = "=2.2.6"
-portable-pty = "=0.9.0"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.133"
-sha2 = "=0.10.8"
-thiserror = "=1.0.69"
-toml = "=0.8.19"
+base64 = "0.22"
+portable-pty = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1"
+toml = "0.8"
 
 [dev-dependencies]
 serde_json = "1"

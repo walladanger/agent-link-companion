@@ -31,6 +31,16 @@ fn paths(root: &Path) -> PathContext {
     }
 }
 
+/// TOML basic strings treat `\` as an escape. Use forward slashes so a
+/// Windows path can be embedded in a manifest fixture.
+fn toml_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn fixture_agent() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_fake-acp-agent"))
+}
+
 fn write_exec(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
@@ -94,6 +104,7 @@ fn missing_binary_is_not_installed_and_logs_no_error() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 #[test]
 fn gemini_on_path_is_ready_with_its_version() {
     let root = scratch();
@@ -129,10 +140,46 @@ fn gemini_on_path_is_ready_with_its_version() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Windows cannot execute a shell-script fixture. Use the crate's real ACP
+/// fixture binary so the same locate -> version-probe path is covered.
+#[cfg(windows)]
+#[test]
+fn gemini_on_path_is_ready_with_its_version() {
+    let root = scratch();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(fixture_agent(), bin.join("gemini.exe")).unwrap();
+    let registry = AgentRegistry::open(RegistryConfig {
+        paths: paths(&root),
+        version_timeout: Duration::from_secs(2),
+        probe_timeout: Duration::from_secs(2),
+        scan_interval: Duration::from_secs(600),
+        path_dirs: Some(vec![bin]),
+    })
+    .unwrap();
+    let gemini = registry.get("gemini").unwrap();
+    assert_eq!(gemini.status.as_str(), "ready");
+    assert_eq!(gemini.version.as_deref(), Some("fake-acp 0.0.1"));
+    let item = registry
+        .list_agents()
+        .agents
+        .into_iter()
+        .find(|agent| agent.id == "gemini")
+        .unwrap();
+    assert_eq!(item.status, "ready");
+    assert_eq!(item.protocol, "acp");
+    assert_eq!(item.install_hint, "npm install -g @google/gemini-cli");
+    let summary = registry.section_summary();
+    assert_eq!(summary.ready, 1);
+    assert_eq!(summary.summary, "1 ready");
+    assert_eq!(summary.badge.unwrap().count, 5);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn version_probe_kills_a_hung_command() {
     let root = scratch();
-    let program = PathBuf::from(env!("CARGO_BIN_EXE_fake-acp-agent"));
+    let program = fixture_agent();
     let pid_file = root.join("hung.pid");
     let manifest = format!(
         r#"
@@ -148,8 +195,8 @@ status = "stable"
 install.hint = "echo hung"
 permissions.default = "ask"
 "#,
-        program = program.display(),
-        pid = pid_file.display(),
+        program = toml_path(&program),
+        pid = toml_path(&pid_file),
     );
     fs::create_dir_all(paths(&root).agents_dir()).unwrap();
     fs::write(paths(&root).agents_dir().join("hung.toml"), manifest).unwrap();
@@ -178,7 +225,7 @@ permissions.default = "ask"
 #[test]
 fn deep_probe_records_capabilities_and_kills_the_fixture() {
     let root = scratch();
-    let program = PathBuf::from(env!("CARGO_BIN_EXE_fake-acp-agent"));
+    let program = fixture_agent();
     let pid_file = root.join("probe.pid");
     let manifest = format!(
         r#"
@@ -194,8 +241,8 @@ status = "stable"
 install.hint = "echo fixture"
 permissions.default = "ask"
 "#,
-        program = program.display(),
-        pid = pid_file.display(),
+        program = toml_path(&program),
+        pid = toml_path(&pid_file),
     );
     fs::create_dir_all(paths(&root).agents_dir()).unwrap();
     fs::write(paths(&root).agents_dir().join("fixture.toml"), manifest).unwrap();
@@ -349,8 +396,13 @@ fn install_plan_is_yellow_and_open_does_not_run_on_this_host() {
     assert!(plan
         .command_line
         .contains("npm install -g @google/gemini-cli"));
-    let error = registry.open_install_console("gemini").unwrap_err();
-    assert!(matches!(error, AgentsError::WindowsOnly));
+    // Opening the console would start a real installer. Only the refusing
+    // platform is exercised here; Windows coverage is manual.
+    #[cfg(not(windows))]
+    {
+        let error = registry.open_install_console("gemini").unwrap_err();
+        assert!(matches!(error, AgentsError::WindowsOnly));
+    }
     let goose = registry.install_console_plan("goose").unwrap_err();
     assert!(matches!(goose, AgentsError::NoInstallCommand(_)));
     let _ = fs::remove_dir_all(&root);

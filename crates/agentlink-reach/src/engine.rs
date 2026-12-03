@@ -55,7 +55,8 @@ pub struct ReachEngine {
 }
 
 impl ReachEngine {
-    pub fn new(
+    #[allow(clippy::too_many_arguments)]
+pub fn new(
         runner: Box<dyn CommandRunner>,
         spawner: Box<dyn ProcessSpawner>,
         fs: Box<dyn Fs>,

@@ -118,10 +118,7 @@ fn decode_http(raw: &[u8]) -> (u16, String) {
 
 fn decode_chunks(mut body: &str) -> String {
     let mut out = String::new();
-    loop {
-        let Some((size_line, rest)) = body.split_once("\r\n") else {
-            break;
-        };
+    while let Some((size_line, rest)) = body.split_once("\r\n") {
         let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
         if size == 0 || rest.len() < size {
             break;
@@ -704,9 +701,21 @@ async fn terminal_cwd_outside_the_root_is_refused_and_inside_runs() {
     let hub = boot().await;
     let created = create_runtime(&hub).await;
     let id = created["id"].as_str().unwrap().to_string();
+    let (echo, echo_args) = if cfg!(windows) {
+        (
+            "cmd.exe",
+            vec![
+                "/C".to_string(),
+                "echo".to_string(),
+                "hello-from-term".to_string(),
+            ],
+        )
+    } else {
+        ("/bin/echo", vec!["hello-from-term".to_string()])
+    };
     hub.fake.set_mode(PromptMode::Terminal {
-        command: "/bin/echo".into(),
-        args: vec!["hello-from-term".into()],
+        command: echo.into(),
+        args: echo_args,
         cwd: Some(hub.root.display().to_string()),
     });
     let mut phone = connect_stream(hub.gateway.local_addr(), &id, Some(0), Some(TOKEN)).await;
@@ -886,10 +895,13 @@ async fn stdio_agent_relays_initialize_and_a_prompt() {
     let root = dir.join("project");
     std::fs::create_dir_all(&root).unwrap();
     let mut commands = StaticCommands::new();
+    // The Windows runner ships `python`; Linux distributions usually only
+    // provide `python3`.
+    let python = if cfg!(windows) { "python" } else { "python3" };
     commands.insert(
         "py",
         CommandLine {
-            program: "python3".into(),
+            program: python.into(),
             args: vec!["-c".into(), STDIO_AGENT.into()],
             env: Vec::new(),
         },

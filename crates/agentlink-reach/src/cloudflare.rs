@@ -473,8 +473,8 @@ pub fn start_quick(
     let origin = ctx.ports.hub_origin();
     let command = CommandRequest::new("cloudflared")
         .args(["tunnel", "--no-autoupdate", "--url", &origin])
-        .env("USERPROFILE", &dir.display().to_string())
-        .env("HOME", &dir.display().to_string());
+        .env("USERPROFILE", dir.display().to_string())
+        .env("HOME", dir.display().to_string());
     let mut child = ctx.spawner.spawn(&command)?;
     let mut collected = String::new();
     for _ in 0..32 {
@@ -581,7 +581,7 @@ fn preview_edit(
 ) -> String {
     let mut text = format!("Write hostname {hub_host}\n{contents}");
     if let Some(plan) = admin {
-        text.push_str("\n");
+        text.push('\n');
         text.push_str(&plan.script);
     }
     text

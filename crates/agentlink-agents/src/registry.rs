@@ -205,6 +205,7 @@ impl AgentCatalog for AgentRegistry {
         let ctx = LocateContext {
             paths: &self.config.paths,
             path_dirs: &path_dirs,
+            search_host_path: self.config.path_dirs.is_none(),
         };
         let reports: Vec<AgentReport> = loaded
             .iter()

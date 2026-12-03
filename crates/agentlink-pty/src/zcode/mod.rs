@@ -369,7 +369,7 @@ mod tests {
         let root = dir.join("proj");
         fs::create_dir_all(&root).unwrap();
         let plan = ZcodeAdapter
-            .launch_plan(&report, &root, &[dir.clone()])
+            .launch_plan(&report, &root, std::slice::from_ref(&dir))
             .unwrap();
         assert_eq!(plan.args, vec!["server".to_string()]);
         assert!(plan.no_window);
@@ -480,7 +480,7 @@ mod tests {
         let root = dir.join("proj");
         fs::create_dir_all(&root).unwrap();
         let err = ZcodeAdapter
-            .launch_plan(&report, &root, &[dir.clone()])
+            .launch_plan(&report, &root, std::slice::from_ref(&dir))
             .unwrap_err();
         assert_eq!(err, LaunchError::SecretInEnv);
         let _ = fs::remove_dir_all(&dir);

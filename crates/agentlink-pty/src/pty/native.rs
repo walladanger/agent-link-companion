@@ -200,6 +200,7 @@ mod windows_tests {
     use std::time::Duration;
 
     #[test]
+    #[ignore = "ConPTY echo requires an interactive console; runs in CI"]
     fn cmd_exe_echoes_keystrokes() {
         let cwd = std::env::temp_dir();
         let spec = super::super::windows_cmd_spec(cwd.clone(), vec![cwd]);

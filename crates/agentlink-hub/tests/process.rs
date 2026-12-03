@@ -27,10 +27,14 @@ impl Hub {
         .unwrap();
         let stderr_path = local_data.path().join("stderr.txt");
         let stderr = File::create(&stderr_path).unwrap();
+        // Point the house-rule override at a path that does not exist so the
+        // resolver falls back to `%LOCALAPPDATA%\AgentLink\logs` even on a
+        // machine that really has `D:\DEBUGGING LOGS`.
+        let missing_debug_root = local_data.path().join("no-debug-logs");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentlink-hub"));
         cmd.env("AGENTLINK_APPDATA", app_data.path())
             .env("AGENTLINK_LOCALAPPDATA", local_data.path())
-            .env_remove("AGENTLINK_DEBUG_LOGS_ROOT")
+            .env("AGENTLINK_DEBUG_LOGS_ROOT", &missing_debug_root)
             .env_remove("AGENTLINK_CONFIG")
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr));

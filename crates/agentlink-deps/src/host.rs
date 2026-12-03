@@ -204,11 +204,10 @@ impl UtcStamp {
 
     pub fn to_unix(&self) -> i64 {
         let days = days_from_civil(self.year, self.month as i32, self.day as i32);
-        let secs = days * 86_400
+        days * 86_400
             + i64::from(self.hour) * 3600
             + i64::from(self.min) * 60
-            + i64::from(self.sec);
-        secs
+            + i64::from(self.sec)
     }
 
     pub fn parse_rfc3339(text: &str) -> Option<Self> {

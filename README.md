@@ -2,7 +2,7 @@
 
 Free, open-source Windows companion for the Agent Link phone app. A per-user Rust hub (`agentlink-hub`) listens on loopback, and a tray app (added separately) talks to it over a named pipe.
 
-This branch is the foundation: the Cargo workspace, the shared protocol types, configuration, paths, logging, and the admin pipe. Later components plug in through the wiring points in `crates/agentlink-hub`.
+The workspace contains the foundation (protocol, config, logging, admin pipe) plus the work packages that plug into it: agents and the process supervisor, the runtime gateway, pairing and OpenCode, Zcode and the PTY fallback, dependency/reachability management, and the security and packaging layer. Components attach through the wiring points in `crates/agentlink-hub`.
 
 ## License
 
@@ -13,21 +13,33 @@ This branch is the foundation: the Cargo workspace, the shared protocol types, c
 ```text
 crates/agentlink-protocol   Hub protocol and Tray IPC types
 crates/agentlink-core       Config, paths, logging, lock, admin pipe, /v1/health
-crates/agentlink-hub        Hub binary
+crates/agentlink-hub        Hub binary and wiring points
+crates/agentlink-agents     Agent manifests, detection, registry import (WP-02)
+crates/agentlink-supervisor Process supervisor, job objects, restart policy (WP-03)
+crates/agentlink-gateway    Phone WebSocket, ACP relay, replay, remote listener (WP-04)
+crates/agentlink-pairing    Device pairing, tokens, revocation, rate limits (WP-05)
+crates/agentlink-opencode   OpenCode detection, repair, combined QR (WP-06)
+crates/agentlink-pty        Zcode bridge and ConPTY fallback (WP-07)
+crates/agentlink-deps       Dependency detection and one-prompt install (WP-18)
+crates/agentlink-reach      Tailscale Funnel/Serve and Cloudflare tunnels (WP-08/09)
+crates/agentlink-security   Secrets, origin checks, redaction, pipe ACLs (WP-13)
+adapters/                   Shipped agent and PTY manifests
+packaging/, installer/      NSIS installer, updater, winget, supply chain (WP-14)
 apps/tray                   Tray app (separate package; optional until it lands)
 ```
 
-The workspace `members` list is `crates/*` plus `apps/tray/src-tauri`. New Rust components belong in their own crate under `crates/` and are picked up by the glob.
+The workspace `members` list is `crates/*` plus `apps/tray/src-tauri`. New Rust components belong in their own crate under `crates/` and are picked up by the glob. `apps/tray` is owned by the Tray package; while it is absent, run `packaging/ensure-workspace.ps1` (or `.sh`) to create the local placeholder the manifest needs, or run the package you are testing with `-p`. The placeholder is never committed.
 
 ## Build
 
 ```bash
+packaging/ensure-workspace.ps1   # once, while apps/tray is absent
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-`cargo check --target x86_64-pc-windows-gnu` typechecks the Windows-only pipe code. CI runs fmt, clippy, and tests on `ubuntu-latest` and `windows-latest`. The node job runs only when `apps/tray/package.json` exists.
+`cargo check --target x86_64-pc-windows-gnu` typechecks the Windows-only pipe, job-object, and Credential Manager code. CI runs fmt, clippy, and tests on `ubuntu-latest` and `windows-latest`. The node job runs only when `apps/tray/package.json` exists. The manual Release workflow builds the unsigned NSIS installer and runs `cargo deny` for licenses, bans, and sources.
 
 The hub binary:
 

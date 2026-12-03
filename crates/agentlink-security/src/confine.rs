@@ -88,6 +88,16 @@ fn parse_lexical(raw: &str) -> Result<LexicalPath, ConfineError> {
     }
     let sep = if raw.contains('\\') { '\\' } else { '/' };
     let unified = raw.replace('/', "\\");
+    // Windows `canonicalize` returns verbatim paths prefixed with `\\?\` (or
+    // `\\?\UNC\` for UNC shares). Strip that prefix so the rest parses as an
+    // ordinary drive or UNC path.
+    let unified = if let Some(rest) = unified.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = unified.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        unified
+    };
     let unc = unified.starts_with("\\\\");
     let mut rest = unified.as_str();
     let mut drive = None;

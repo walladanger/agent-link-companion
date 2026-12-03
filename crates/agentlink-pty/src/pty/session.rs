@@ -362,9 +362,8 @@ impl Drop for PtySession {
             let _ = self.control.lock().expect("pty").kill();
             self.shared.push_exit(-1);
         }
-        for handle in self.threads.lock().expect("threads").drain(..) {
-            let _ = handle.join();
-        }
+        // Detach reader threads so a blocked read cannot hang process teardown.
+        let _ = self.threads.lock().expect("threads").drain(..);
     }
 }
 

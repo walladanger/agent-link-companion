@@ -53,6 +53,7 @@ impl HttpGet for EchoHttp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ctx<'a>(
     runner: &'a ScriptedRunner,
     spawner: &'a ScriptedSpawner,
@@ -121,7 +122,7 @@ fn funnel_targets_the_remote_ingress_and_opencode_and_sse_is_unverified() {
             "tailscale funnel --bg --https=8443 http://127.0.0.1:28894".to_string(),
         ]
     );
-    assert!(!OPENCODE_SSE_VERIFIED);
+    const { assert!(!OPENCODE_SSE_VERIFIED) };
     let urls = addresses(TailscaleMode::Funnel, "desktop.tailnet.ts.net.");
     assert_eq!(urls[0].url, "https://desktop.tailnet.ts.net");
     assert_eq!(urls[1].url, "https://desktop.tailnet.ts.net:8443");
@@ -251,7 +252,7 @@ fn named_tunnel_preserves_opencode_and_uses_one_admin_batch() {
     let paths = paths();
     let config = paths.user_config_yml();
     fs.insert(&config, OPENCODE_CONFIG);
-    fs.insert(&paths.cert_pem(), b"cert");
+    fs.insert(paths.cert_pem(), b"cert");
     let before = fs.bytes(&config).unwrap();
     let clock = clock();
     let elevator = RecordingElevator::default();
@@ -335,8 +336,8 @@ fn invalid_ingress_restores_the_original_bytes() {
         .then_output(CommandOutput::fail(1, "", "bad ingress"));
     let fs = MemoryFs::new();
     let paths = paths();
-    fs.insert(&paths.user_config_yml(), OPENCODE_CONFIG);
-    fs.insert(&paths.cert_pem(), b"cert");
+    fs.insert(paths.user_config_yml(), OPENCODE_CONFIG);
+    fs.insert(paths.cert_pem(), b"cert");
     let clock = clock();
     let elevator = RecordingElevator::default();
     let opener = RecordingOpener::default();
@@ -379,8 +380,8 @@ fn dashboard_token_service_is_not_reinstalled_and_opencode_config_is_untouched()
         .then_ok("dns");
     let fs = MemoryFs::new();
     let paths = paths();
-    fs.insert(&paths.user_config_yml(), OPENCODE_CONFIG);
-    fs.insert(&paths.cert_pem(), b"cert");
+    fs.insert(paths.user_config_yml(), OPENCODE_CONFIG);
+    fs.insert(paths.cert_pem(), b"cert");
     let before = fs.bytes(&paths.user_config_yml()).unwrap();
     let clock = clock();
     let elevator = RecordingElevator::default();
@@ -409,7 +410,7 @@ fn dashboard_token_service_is_not_reinstalled_and_opencode_config_is_untouched()
     let run = applied.child_command.unwrap();
     let rendered = run.display();
     assert!(rendered.contains("tunnel run"), "{rendered}");
-    assert!(rendered.contains("service install") == false, "{rendered}");
+    assert!(!rendered.contains("service install"), "{rendered}");
     assert!(rendered.contains(&paths.separate_tunnel_dir().display().to_string()));
     let log_dir = agentlink_deps::resolve_log_dir(&paths, &fs);
     let log = fs
@@ -431,7 +432,7 @@ fn quick_tunnel_uses_an_isolated_directory_and_emits_a_new_address() {
     let runner = ScriptedRunner::new();
     let fs = MemoryFs::new();
     let paths = paths();
-    fs.insert(&paths.user_config_yml(), OPENCODE_CONFIG);
+    fs.insert(paths.user_config_yml(), OPENCODE_CONFIG);
     let before = fs.bytes(&paths.user_config_yml()).unwrap();
     let clock = clock();
     let elevator = RecordingElevator::default();
@@ -555,3 +556,4 @@ fn crlf_config_round_trips_through_backup() {
     assert_eq!(fs.bytes(&config).unwrap(), original);
     let _ = PathBuf::from(&record.source);
 }
+

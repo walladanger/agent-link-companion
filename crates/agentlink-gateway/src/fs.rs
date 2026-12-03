@@ -153,7 +153,28 @@ pub fn confine(root: &Path, requested: &Path) -> Result<PathBuf, ConfineError> {
 }
 
 fn is_inside(root: &Path, path: &Path) -> bool {
-    path.starts_with(root)
+    comparable(path).starts_with(comparable(root))
+}
+
+/// Windows canonical paths carry the `\\?\` verbatim prefix and are
+/// case-insensitive. Strip the prefix and fold case so a canonical root and a
+/// caller-supplied absolute path compare on equal terms.
+#[cfg(windows)]
+fn comparable(path: &Path) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    let text = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => match text.strip_prefix(r"\\?\") {
+            Some(rest) => rest.to_string(),
+            None => text.into_owned(),
+        },
+    };
+    PathBuf::from(text.to_lowercase())
+}
+
+#[cfg(not(windows))]
+fn comparable(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 fn normalize(path: &Path) -> PathBuf {

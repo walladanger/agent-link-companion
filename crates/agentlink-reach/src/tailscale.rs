@@ -127,7 +127,7 @@ pub fn parse_forwards(text: &str) -> Vec<Forward> {
             .split_whitespace()
             .next()
             .unwrap_or(url_tail)
-            .trim_end_matches(|ch: char| matches!(ch, ')' | ','))
+            .trim_end_matches([')', ','])
             .to_string();
         if !target.is_empty() {
             found.push(Forward { url, target });
@@ -156,7 +156,7 @@ pub fn extract_tailscale_urls(text: &str) -> Vec<String> {
             .map(|rel| index + rel)
             .unwrap_or(rest.len());
         let url = rest[index..end]
-            .trim_end_matches(|ch: char| matches!(ch, '.' | ',' | ')' | ']' | '"'))
+            .trim_end_matches(['.', ',', ')', ']', '"'])
             .to_string();
         if !urls.contains(&url) {
             urls.push(url);

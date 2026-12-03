@@ -518,11 +518,14 @@ fn yellow_console_is_not_how_pair_is_captured() {
 
 #[tokio::test]
 async fn process_cli_captures_stdout_without_a_shell() {
-    let cli = ProcessCli::new("echo");
-    let output = cli
-        .run(&["hello-agentlink"], Duration::from_secs(5))
-        .await
-        .unwrap();
+    // `echo` is a shell builtin on Windows, so use a real executable there.
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
+        ("cmd.exe", &["/C", "echo", "hello-agentlink"])
+    } else {
+        ("echo", &["hello-agentlink"])
+    };
+    let cli = ProcessCli::new(program);
+    let output = cli.run(args, Duration::from_secs(5)).await.unwrap();
     assert_eq!(output.status, 0);
     assert!(output.stdout.contains("hello-agentlink"));
 }

@@ -118,23 +118,12 @@ impl SetupReport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredReach {
     pub path: Option<ReachPath>,
     pub hub_url: Option<String>,
     pub opencode_url: Option<String>,
     pub quick_url: Option<String>,
-}
-
-impl Default for StoredReach {
-    fn default() -> Self {
-        Self {
-            path: None,
-            hub_url: None,
-            opencode_url: None,
-            quick_url: None,
-        }
-    }
 }
 
 pub fn load_state(

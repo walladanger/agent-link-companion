@@ -24,6 +24,12 @@ fn scratch() -> PathBuf {
     dir
 }
 
+/// The crate's own fixture binary keeps these tests free of `sh`, `touch`, and
+/// `printf`, which Windows does not provide.
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_spawn-tree"))
+}
+
 fn request(dir: &std::path::Path, program: PathBuf, args: Vec<String>) -> StartRequest {
     let project = dir.join("project");
     fs::create_dir_all(&project).unwrap();
@@ -51,8 +57,13 @@ async fn cwd_outside_allowed_roots_is_403_and_does_not_spawn() {
     let marker = dir.join("should-not-run");
     let mut req = request(
         &dir,
-        PathBuf::from("sh"),
-        vec!["-c".into(), format!("touch {}", marker.display())],
+        fixture(),
+        vec![
+            "--exit".into(),
+            "0".into(),
+            "--marker".into(),
+            marker.display().to_string(),
+        ],
     );
     req.cwd = outside;
     req.allowed_roots = vec![allowed];
@@ -73,7 +84,7 @@ async fn symlink_that_escapes_the_root_is_403() {
     fs::create_dir_all(&allowed).unwrap();
     fs::create_dir_all(&outside).unwrap();
     std::os::unix::fs::symlink(&outside, allowed.join("link")).unwrap();
-    let mut req = request(&dir, PathBuf::from("sh"), vec!["-c".into(), "true".into()]);
+    let mut req = request(&dir, fixture(), vec!["--exit".into(), "0".into()]);
     req.cwd = allowed.join("link");
     req.allowed_roots = vec![allowed];
     let supervisor = Supervisor::new(std::sync::Arc::new(MemorySecretStore::new()));
@@ -85,7 +96,7 @@ async fn symlink_that_escapes_the_root_is_403() {
 #[tokio::test]
 async fn empty_allow_list_is_refused() {
     let dir = scratch();
-    let mut req = request(&dir, PathBuf::from("sh"), vec!["-c".into(), "true".into()]);
+    let mut req = request(&dir, fixture(), vec!["--exit".into(), "0".into()]);
     req.allowed_roots.clear();
     let supervisor = Supervisor::new(std::sync::Arc::new(MemorySecretStore::new()));
     let err = must_err(supervisor.start(req).await);
@@ -136,8 +147,8 @@ async fn stderr_is_redacted_into_the_runtime_log() {
     let dir = scratch();
     let req = request(
         &dir,
-        PathBuf::from("sh"),
-        vec!["-c".into(), "echo alk_test_SECRET123 >&2".into()],
+        fixture(),
+        vec!["--stderr".into(), "alk_test_SECRET123".into()],
     );
     let supervisor = Supervisor::new(std::sync::Arc::new(MemorySecretStore::new()));
     let mut events = supervisor.subscribe();
@@ -162,10 +173,12 @@ async fn secrets_are_resolved_and_a_missing_secret_does_not_spawn() {
     store.insert("gemini-api-key", "s3cr3t-value");
     let mut req = request(
         &dir,
-        PathBuf::from("sh"),
+        fixture(),
         vec![
-            "-c".into(),
-            format!("printf %s \"$GEMINI_API_KEY\" > {}", output.display()),
+            "--env".into(),
+            "GEMINI_API_KEY".into(),
+            "--out".into(),
+            output.display().to_string(),
         ],
     );
     req.env.insert(
@@ -185,8 +198,13 @@ async fn secrets_are_resolved_and_a_missing_secret_does_not_spawn() {
     let marker = dir.join("missing-secret-ran");
     let mut missing = request(
         &dir,
-        PathBuf::from("sh"),
-        vec!["-c".into(), format!("touch {}", marker.display())],
+        fixture(),
+        vec![
+            "--exit".into(),
+            "0".into(),
+            "--marker".into(),
+            marker.display().to_string(),
+        ],
     );
     missing.env.insert(
         "TOKEN".into(),
@@ -429,7 +447,24 @@ fn alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    let Ok(output) = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().any(|line| {
+        line.split(',')
+            .nth(1)
+            .map(|field| field.trim_matches('"').trim() == pid.to_string())
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn alive(_pid: u32) -> bool {
     false
 }

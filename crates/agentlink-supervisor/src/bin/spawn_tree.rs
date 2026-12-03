@@ -17,8 +17,12 @@ fn main() {
         Some("--child") => child(&args[1]),
         Some("--tree") => tree(&args[1]),
         Some("--exit") => exit_mode(&args),
+        Some("--stderr") => stderr_mode(&args),
+        Some("--env") => env_mode(&args),
         _ => {
-            eprintln!("usage: spawn-tree --tree DIR | --exit CODE --marker FILE");
+            eprintln!(
+                "usage: spawn-tree --tree DIR | --exit CODE --marker FILE | --stderr TEXT | --env NAME --out FILE"
+            );
             process::exit(2);
         }
     }
@@ -81,6 +85,26 @@ fn exit_mode(args: &[String]) {
         .as_millis();
     let _ = writeln!(file, "{millis}");
     process::exit(code);
+}
+
+fn stderr_mode(args: &[String]) {
+    let text = args.get(1).map(String::as_str).unwrap_or("");
+    eprintln!("{text}");
+}
+
+fn env_mode(args: &[String]) {
+    let name = args.get(1).map(String::as_str).unwrap_or("");
+    let out = args
+        .iter()
+        .position(|arg| arg == "--out")
+        .and_then(|index| args.get(index + 1))
+        .map(String::as_str)
+        .unwrap_or("env-out.txt");
+    let value = env::var(name).unwrap_or_default();
+    if let Some(parent) = std::path::Path::new(out).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(out, value).expect("env out");
 }
 
 fn pause() {

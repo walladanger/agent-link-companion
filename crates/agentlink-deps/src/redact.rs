@@ -80,7 +80,8 @@ fn redact_assignment(input: &str, key: &str) -> String {
         out.push_str(&rest[..after_key]);
         out.push_str("=[redacted]");
         let mut skip = 1;
-        let bytes = rest[after_key..].as_bytes();
+        let bytes = rest.as_bytes();
+        let bytes = &bytes[after_key..];
         if !bytes.is_empty() && (bytes[0] == b'=' || bytes[0] == b':') {
             skip = 1;
         } else {

@@ -204,5 +204,5 @@ impl Drop for JobGuard {
 
 #[cfg(windows)]
 fn io_from_windows(err: windows::core::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, err.to_string())
+    io::Error::other(err.to_string())
 }
