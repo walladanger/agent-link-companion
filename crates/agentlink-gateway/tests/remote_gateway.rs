@@ -739,14 +739,14 @@ async fn duplicate_opencode_task_ids_replay_without_new_submission() {
 #[tokio::test]
 async fn path_traversal_is_denied_before_any_upstream_call() {
     let harness = build(default_limits(), vec![], Behavior::Ok, true);
-    let escape = format!("{}\\..\\..", harness.workspace.path().to_string_lossy());
+    let escape = harness.workspace.path().join("..").join("..");
     let reply = call(
         &harness.app,
         "POST",
         "/v1/agents/opencode/tasks",
         Some(OPERATOR),
         Some("traverse-1"),
-        Some(json!({"workspace": escape, "prompt": "read secrets"})),
+        Some(json!({"workspace": escape.to_string_lossy().into_owned(), "prompt": "read secrets"})),
     )
     .await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
@@ -762,7 +762,7 @@ async fn path_traversal_is_denied_before_any_upstream_call() {
         "/v1/agents/opencode/tasks",
         Some(OPERATOR),
         Some("traverse-2"),
-        Some(json!({"workspace": "C:\\Windows", "prompt": "read secrets"})),
+        Some(json!({"workspace": harness.workspace.path().parent().unwrap().to_string_lossy().into_owned(), "prompt": "read secrets"})),
     )
     .await;
     assert_eq!(outside.status, StatusCode::FORBIDDEN);
