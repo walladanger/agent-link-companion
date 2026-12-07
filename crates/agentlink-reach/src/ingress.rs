@@ -376,8 +376,7 @@ pub fn find_trycloudflare_url(text: &str) -> Option<String> {
             .find(char::is_whitespace)
             .map(|rel| start + rel)
             .unwrap_or(rest.len());
-        let url =
-            rest[start..end].trim_end_matches(['.', ',', ')', ']', '"']);
+        let url = rest[start..end].trim_end_matches(['.', ',', ')', ']', '"']);
         if url
             .trim_start_matches("https://")
             .split('/')

@@ -10,6 +10,7 @@ publish = false
 async-trait = "0.1"
 axum = { version = "0.7.9", features = ["json", "ws"] }
 futures = "0.3"
+getrandom = "0.2"
 # Pins keep the crate building on Rust 1.83. Newer releases of these crates
 # require Rust 1.85+ (edition 2024).
 hyper-util = "=0.1.20"
@@ -24,4 +25,5 @@ uuid = { version = "=1.20.0", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "=3.23.0"
+tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = { version = "=0.26.2", default-features = false, features = ["connect"] }

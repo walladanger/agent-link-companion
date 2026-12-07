@@ -556,4 +556,3 @@ fn crlf_config_round_trips_through_backup() {
     assert_eq!(fs.bytes(&config).unwrap(), original);
     let _ = PathBuf::from(&record.source);
 }
-

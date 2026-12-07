@@ -2,7 +2,9 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
 
 jobs:
   rust:
@@ -15,28 +17,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Ephemeral tray member so the workspace loads
-        if: ${{ !hashFiles('apps/tray/src-tauri/Cargo.toml') }}
-        shell: bash
-        run: |
-          # Cargo.toml lists apps/tray/src-tauri. That crate belongs to the
-          # Tray package and may be absent on this branch. The stub is
-          # created only on the runner and is not part of the commit.
-          mkdir -p apps/tray/src-tauri/src
-          cat > apps/tray/src-tauri/Cargo.toml << 'EOF'
-          [package]
-          name = "agentlink-tray"
-          version = "0.0.0"
-          edition = "2021"
-          license = "MIT"
-          publish = false
-          description = "CI stub. The Tray package owns apps/tray."
-
-          [[bin]]
-          name = "agentlink-tray"
-          path = "src/main.rs"
-          EOF
-          printf 'fn main() {}\n' > apps/tray/src-tauri/src/main.rs
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy

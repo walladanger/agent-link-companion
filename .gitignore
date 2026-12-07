@@ -3,3 +3,7 @@
 .DS_Store
 *.sock
 .admin.endpoint
+tools/tunnel-client/*.exe
+tools/github-handshake/config.json
+tools/github-handshake/start-worker.cmd
+dist/

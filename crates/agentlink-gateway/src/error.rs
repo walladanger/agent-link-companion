@@ -20,6 +20,16 @@ pub enum GatewayError {
     PermissionNotFound,
     #[error("paused")]
     Paused,
+    #[error("timeout: {0}")]
+    Timeout(String),
+    #[error("too large: {0}")]
+    TooLarge(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("unavailable: {0}")]
+    Unavailable(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("internal: {0}")]
