@@ -1,0 +1,5 @@
+# Restricted GitHub handshake
+
+This is a pure validation/receipt module, not a running worker. It never starts a process or invokes a model. Run node --test tools/github-handshake/handshake.test.mjs with Node 22+.
+
+For an authorized connectivity test only, use a separate agent-handshake label (never agent-task), exact title agent-handshake:<16 lowercase hex characters>, exact body PING. A local operator must configure the one allowed repository and immutable numeric GitHub author IDs after verifying identities through authenticated GitHub API. The caller must get fresh issue metadata from GitHub REST (user.id mapped to author.id, state normalized to uppercase). Do not trust IDs supplied in issue bodies. Recheck issue state before posting the fixed PONG receipt; use durable per-repository/issue/nonce deduplication and verify existing receipts were authored by the expected worker account before retrying. No private diagnostics or arbitrary output in receipts. No shell/model execution. Do not enable the original agent-task dispatcher until separate security review and explicit authorization. This module alone does not prove remote delivery.
