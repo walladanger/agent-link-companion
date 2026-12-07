@@ -25,4 +25,4 @@ The threat checklist is `THREAT_CHECKLIST.md` and `threat_checklist()`.
 
 Credential Manager, DPAPI, and the named-pipe security descriptor are behind `cfg(windows)`. Linux tests use the memory store and check the SDDL string. `cargo check --target x86_64-pc-windows-gnu` typechecks the Windows code. It does not execute Credential Manager, DPAPI, or `CreateNamedPipe`.
 
-The workspace manifest lists `apps/tray/src-tauri`. Until that crate exists, run `../../packaging/ensure-workspace.sh` so Cargo can load the workspace. Do not commit the placeholder.
+The workspace manifest lists `crates/*`. Run `../../packaging/ensure-workspace.sh` to verify it loads from a clean checkout.

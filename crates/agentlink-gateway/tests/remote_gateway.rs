@@ -31,6 +31,8 @@ enum Behavior {
     Ok,
     Slow,
     Unavailable,
+    /// The first load fails, later loads succeed (failure reconciliation).
+    FailOnce,
 }
 
 struct FakeProvider {
@@ -39,6 +41,7 @@ struct FakeProvider {
     capabilities: Capabilities,
     models: Vec<ModelRecord>,
     calls: Arc<Mutex<Vec<String>>>,
+    attempts: AtomicUsize,
 }
 
 impl FakeProvider {
@@ -49,6 +52,7 @@ impl FakeProvider {
             capabilities,
             models,
             calls: Arc::new(Mutex::new(Vec::new())),
+            attempts: AtomicUsize::new(0),
         }
     }
 
@@ -100,6 +104,15 @@ impl ProviderAdapter for FakeProvider {
             Behavior::Slow => {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 Ok(json!({"loaded": model}))
+            }
+            Behavior::FailOnce => {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(agentlink_gateway::GatewayError::Unavailable(
+                        "first attempt fails (fixture)".into(),
+                    ))
+                } else {
+                    Ok(json!({"loaded": model}))
+                }
             }
             Behavior::Unavailable => Err(agentlink_gateway::GatewayError::Unavailable(
                 "provider is offline".into(),
@@ -176,6 +189,7 @@ impl OpenCodeApi for FakeOpenCode {
             prompt: request.prompt,
             title: request.title,
             model: request.model,
+            provider: request.provider,
         })
     }
 
@@ -302,6 +316,10 @@ fn full_capabilities() -> Capabilities {
         cancel: true,
         native_inference: true,
         gpu_telemetry: false,
+        tool_calling: false,
+        context_config: false,
+        multi_gpu_split: false,
+        gguf_source: false,
     }
 }
 
@@ -330,9 +348,14 @@ fn build(
             cancel: false,
             native_inference: true,
             gpu_telemetry: false,
+            tool_calling: false,
+            context_config: false,
+            multi_gpu_split: false,
+            gguf_source: false,
         },
         models: vec![],
         calls: Arc::new(Mutex::new(Vec::new())),
+        attempts: AtomicUsize::new(0),
     });
     let llama = Arc::new(FakeProvider {
         kind: ProviderKind::LlamaCpp,
@@ -345,9 +368,14 @@ fn build(
             cancel: false,
             native_inference: true,
             gpu_telemetry: false,
+            tool_calling: false,
+            context_config: false,
+            multi_gpu_split: false,
+            gguf_source: false,
         },
         models: vec![],
         calls: Arc::new(Mutex::new(Vec::new())),
+        attempts: AtomicUsize::new(0),
     });
     let lm = Arc::new(FakeProvider {
         kind: ProviderKind::LmStudio,
@@ -360,9 +388,14 @@ fn build(
             cancel: false,
             native_inference: true,
             gpu_telemetry: false,
+            tool_calling: false,
+            context_config: false,
+            multi_gpu_split: false,
+            gguf_source: false,
         },
         models: vec![],
         calls: Arc::new(Mutex::new(Vec::new())),
+        attempts: AtomicUsize::new(0),
     });
 
     let mut auth = MapScopedAuthenticator::new();
@@ -379,6 +412,20 @@ fn build(
         ScopedPrincipal::new(
             "phone-operator",
             "tok-manage",
+            [
+                Scope::LocalAiRead,
+                Scope::LocalAiManage,
+                Scope::AgentsRead,
+                Scope::AgentsRun,
+                Scope::McpInvoke,
+            ],
+        ),
+    );
+    auth.insert(
+        "alk_second_operator_token_4",
+        ScopedPrincipal::new(
+            "phone-operator-2",
+            "tok-manage-2",
             [
                 Scope::LocalAiRead,
                 Scope::LocalAiManage,
@@ -479,6 +526,7 @@ fn default_limits() -> Limits {
 
 const READER: &str = "alk_read_only_token_value_1";
 const OPERATOR: &str = "alk_manage_token_value_2";
+const SECOND_OPERATOR: &str = "alk_second_operator_token_4";
 
 // --- Authentication and authorization --------------------------------------
 
@@ -1586,4 +1634,158 @@ async fn portal_contract_shapes_match_the_agent_portal_client() {
     .await;
     assert_eq!(unsupported.status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(unsupported.body["error"], "unsupported_operation");
+}
+
+// --- Remediation regressions (review seq 1864) ------------------------------
+
+#[tokio::test]
+async fn idempotency_keys_do_not_cross_providers_or_clients() {
+    let harness = build(
+        default_limits(),
+        vec![model("llama3.1:8b", None)],
+        Behavior::Ok,
+        true,
+    );
+    let body = json!({"model": "llama3.1:8b", "confirm": true, "requiredMib": 1024});
+
+    let ollama = call(
+        &harness.app,
+        "POST",
+        "/v1/local-ai/providers/ollama/models/load",
+        Some(OPERATOR),
+        Some("shared-key-1"),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(ollama.status, StatusCode::ACCEPTED);
+    assert_eq!(ollama.body["provider"], "ollama");
+
+    // Same key and body, different provider: must not replay the Ollama receipt.
+    let lmstudio = call(
+        &harness.app,
+        "POST",
+        "/v1/local-ai/providers/lmstudio/models/load",
+        Some(OPERATOR),
+        Some("shared-key-1"),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(lmstudio.status, StatusCode::NOT_IMPLEMENTED);
+    assert_ne!(lmstudio.body["receiptId"], ollama.body["receiptId"]);
+
+    // Same key, same route, different device: must execute, not replay.
+    let other_device = call(
+        &harness.app,
+        "POST",
+        "/v1/local-ai/providers/ollama/models/load",
+        Some(SECOND_OPERATOR),
+        Some("shared-key-1"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(other_device.status, StatusCode::ACCEPTED);
+    assert_ne!(other_device.body["receiptId"], ollama.body["receiptId"]);
+    assert_eq!(
+        harness
+            .provider_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.starts_with("load:"))
+            .count(),
+        2,
+        "both loads must reach the adapter"
+    );
+}
+
+#[tokio::test]
+async fn failed_operations_release_their_idempotency_key() {
+    let harness = build(
+        default_limits(),
+        vec![model("llama3.1:8b", Some(4 * 1024 * 1024 * 1024))],
+        Behavior::FailOnce,
+        true,
+    );
+    let body = json!({"model": "llama3.1:8b", "confirm": true, "requiredMib": 1024});
+    let first = call(
+        &harness.app,
+        "POST",
+        "/v1/local-ai/providers/ollama/models/load",
+        Some(OPERATOR),
+        Some("retry-key-1"),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(first.body["error"], "unavailable");
+
+    // The key is free again after the failure, so the retry runs and succeeds.
+    let retry = call(
+        &harness.app,
+        "POST",
+        "/v1/local-ai/providers/ollama/models/load",
+        Some(OPERATOR),
+        Some("retry-key-1"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(retry.status, StatusCode::ACCEPTED);
+    assert_eq!(retry.body["provider"], "ollama");
+}
+
+#[tokio::test]
+async fn audit_never_records_the_caller_idempotency_key() {
+    let harness = build(default_limits(), vec![], Behavior::Ok, true);
+    let marker = "sensitive-marker-value-9d1f";
+    // A write without the manage scope returns 400/403 but still gets audited.
+    let reply = call(
+        &harness.app,
+        "POST",
+        "/v1/local-ai/providers/ollama/models/load",
+        Some(READER),
+        Some(marker),
+        Some(json!({"model": "x"})),
+    )
+    .await;
+    assert!(reply.status.is_client_error(), "{}", reply.status);
+    let audit = std::fs::read_to_string(harness.audit_dir.path().join("audit.jsonl")).unwrap();
+    assert!(!audit.contains(marker), "audit leaked the key: {audit}");
+    assert!(audit.contains("\"idempotent\":true"));
+}
+
+#[tokio::test]
+async fn assignment_is_persisted_and_reported_in_status() {
+    let harness = build(
+        default_limits(),
+        vec![model("llama3.1:8b", Some(4 * 1024 * 1024 * 1024))],
+        Behavior::Ok,
+        true,
+    );
+    let assigned = call(
+        &harness.app,
+        "POST",
+        "/v1/local-ai/agents/agent-1/model",
+        Some(OPERATOR),
+        Some("assign-persist-1"),
+        Some(json!({"provider": "ollama", "modelId": "llama3.1:8b", "confirmed": true})),
+    )
+    .await;
+    assert_eq!(assigned.status, StatusCode::OK);
+    assert_eq!(assigned.body["applied"], true);
+    assert_eq!(assigned.body["assignment"]["agentId"], "agent-1");
+
+    let status = call(
+        &harness.app,
+        "GET",
+        "/v1/local-ai/status",
+        Some(READER),
+        None,
+        None,
+    )
+    .await;
+    let assignments = status.body["assignments"].as_array().unwrap();
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0]["agentId"], "agent-1");
+    assert_eq!(assignments[0]["modelId"], "llama3.1:8b");
+    assert_eq!(assignments[0]["provider"], "ollama");
 }

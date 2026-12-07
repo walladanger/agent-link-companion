@@ -69,6 +69,14 @@ pub struct Capabilities {
     pub cancel: bool,
     pub native_inference: bool,
     pub gpu_telemetry: bool,
+    /// The gateway exposes a tool-calling surface for this provider.
+    pub tool_calling: bool,
+    /// The gateway can set a model's context length at load time.
+    pub context_config: bool,
+    /// The gateway can split one model across several GPUs.
+    pub multi_gpu_split: bool,
+    /// The provider serves GGUF weights (llama.cpp family).
+    pub gguf_source: bool,
 }
 
 impl Capabilities {
@@ -81,6 +89,10 @@ impl Capabilities {
             cancel: false,
             native_inference: true,
             gpu_telemetry: false,
+            tool_calling: false,
+            context_config: false,
+            multi_gpu_split: false,
+            gguf_source: false,
         }
     }
 }
@@ -218,6 +230,12 @@ impl OllamaAdapter {
             cancel: false,
             native_inference: true,
             gpu_telemetry: false,
+            // Ollama can chat with tools, but this gateway exposes no
+            // tool-calling route, so the capability stays false here.
+            tool_calling: false,
+            context_config: false,
+            multi_gpu_split: false,
+            gguf_source: true,
         }
     }
 }
@@ -533,6 +551,10 @@ impl ProviderAdapter for UnslothAdapter {
             cancel: false,
             native_inference: true,
             gpu_telemetry: false,
+            tool_calling: false,
+            context_config: false,
+            multi_gpu_split: false,
+            gguf_source: false,
         }
     }
 

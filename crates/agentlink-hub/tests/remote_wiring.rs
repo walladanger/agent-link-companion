@@ -30,6 +30,7 @@ fn config(dir: &std::path::Path) -> remote::RemoteApiConfig {
         openbot_opt_in: false,
         openbot_agent: Some("admin".into()),
         workspace_roots: vec![PathBuf::from(".")],
+        assignments_file: dir.join("assignments.json"),
     }
 }
 

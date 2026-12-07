@@ -42,11 +42,11 @@ fn portal_capabilities(capabilities: &Capabilities) -> Value {
         "pauseDownload": false,
         "cancelOperation": capabilities.cancel,
         "streaming": capabilities.native_inference,
-        "toolCalling": true,
-        "contextConfig": capabilities.load,
-        "multiGpuSplit": capabilities.load,
+        "toolCalling": capabilities.tool_calling,
+        "contextConfig": capabilities.context_config,
+        "multiGpuSplit": capabilities.multi_gpu_split,
         "nativePythonInference": capabilities.native_inference,
-        "ggufSource": capabilities.list_models || capabilities.pull,
+        "ggufSource": capabilities.gguf_source,
     })
 }
 
@@ -155,6 +155,7 @@ pub fn status(
     telemetry: &TelemetrySnapshot,
     scopes: &[Scope],
     opencode_sessions: usize,
+    assignments: &[crate::assignments::AgentAssignment],
 ) -> Value {
     let model_count: usize = snapshots.iter().map(|row| row.models.len()).sum();
     let loaded_count: usize = snapshots
@@ -175,7 +176,7 @@ pub fn status(
         "keepInferenceAliveOnDisconnect": true,
         "activeModelCount": loaded_count,
         "activeAgentSessionCount": opencode_sessions,
-        "assignments": Vec::<Value>::new(),
+        "assignments": assignments,
         "checkedAt": now_rfc3339(),
         "ok": true,
         "providers": { "available": available, "count": snapshots.len() },
@@ -356,6 +357,10 @@ mod tests {
                 cancel: false,
                 native_inference: true,
                 gpu_telemetry: false,
+                tool_calling: false,
+                context_config: false,
+                multi_gpu_split: false,
+                gguf_source: true,
             },
             models: vec![ModelRecord {
                 id: "llama3.1:8b".into(),
@@ -378,6 +383,11 @@ mod tests {
         assert_eq!(row["availability"], "online");
         assert_eq!(row["capabilities"]["load"], true);
         assert_eq!(row["capabilities"]["cancelOperation"], false);
+        // Only capabilities the adapters actually evidence are claimed.
+        assert_eq!(row["capabilities"]["toolCalling"], false);
+        assert_eq!(row["capabilities"]["multiGpuSplit"], false);
+        assert_eq!(row["capabilities"]["contextConfig"], false);
+        assert_eq!(row["capabilities"]["ggufSource"], true);
         assert_eq!(row["models"][0]["status"], "running");
         assert_eq!(row["models"][0]["sizeBytes"], 4_294_967_296u64);
         assert_eq!(row["models"][0]["contextLength"], 8192);
@@ -502,7 +512,7 @@ mod tests {
             aggregate_used_mib: 0,
             aggregate_free_mib: 0,
         };
-        let value = status(&[snapshot], &telemetry, &[Scope::AgentsRead], 3);
+        let value = status(&[snapshot], &telemetry, &[Scope::AgentsRead], 3, &[]);
         assert_eq!(value["protocolVersion"], "1");
         assert_eq!(value["remoteState"], "on");
         assert_eq!(value["scopes"][0], "agents:read");

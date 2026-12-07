@@ -42,6 +42,7 @@ pub struct RemoteApiConfig {
     pub openbot_opt_in: bool,
     pub openbot_agent: Option<String>,
     pub workspace_roots: Vec<PathBuf>,
+    pub assignments_file: PathBuf,
 }
 
 fn env_or(name: &str, fallback: &str) -> String {
@@ -137,6 +138,10 @@ pub fn from_env(paths: &Paths, remote_port: u16, allowed_roots: &[String]) -> Re
     RemoteApiConfig {
         listen,
         key_file,
+        assignments_file: std::env::var("AGENTLINK_ASSIGNMENTS_FILE")
+            .ok()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| paths.state_dir.join("assignments.json")),
         ollama_url: env_or("AGENTLINK_OLLAMA_URL", "http://127.0.0.1:11434"),
         lmstudio_url: env_or("AGENTLINK_LMSTUDIO_URL", "http://127.0.0.1:1234"),
         unsloth_url: env_or("AGENTLINK_UNSLOTH_URL", "http://127.0.0.1:8888"),
@@ -229,6 +234,19 @@ pub async fn start(
         },
     );
 
+    let assignment_store: Arc<dyn agentlink_gateway::AssignmentStore> =
+        match agentlink_gateway::FileAssignmentStore::open(&config.assignments_file) {
+            Ok(store) => Arc::new(store),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    path = %config.assignments_file.display(),
+                    "assignment store unavailable; routing changes will not persist"
+                );
+                Arc::new(agentlink_gateway::MemoryAssignmentStore::new())
+            }
+        };
+
     let mut state = RemoteState::new(
         Arc::new(auth),
         Arc::new(providers),
@@ -238,6 +256,7 @@ pub async fn start(
         AuditLog::new(log_dir),
         Limits::default(),
     );
+    state = state.with_assignment_store(assignment_store);
     if let Some(agent) = &config.openbot_agent {
         state = state.with_openbot_default_agent(agent.clone());
     }

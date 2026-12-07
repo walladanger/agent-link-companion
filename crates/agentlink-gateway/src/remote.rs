@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
 use crate::agents::{OpenBotApi, OpenBotTaskRequest, OpenCodeApi, OpenCodeTaskRequest};
+use crate::assignments::{AgentAssignment, AssignmentStore, MemoryAssignmentStore};
 use crate::audit::AuditLog;
 use crate::error::GatewayError;
 use crate::mcp::{self, McpBackend, McpOutcome};
@@ -70,6 +71,7 @@ pub struct RemoteState {
     openbot: Arc<dyn OpenBotApi>,
     audit: AuditLog,
     idempotency: Arc<IdempotencyStore>,
+    assignments: Arc<dyn AssignmentStore>,
     openbot_default_agent: Option<String>,
     read_limiter: Arc<RateLimiter>,
     write_limiter: Arc<RateLimiter>,
@@ -102,11 +104,18 @@ impl RemoteState {
             openbot,
             audit,
             idempotency: Arc::new(IdempotencyStore::new(Duration::from_secs(3600))),
+            assignments: Arc::new(MemoryAssignmentStore::new()),
             openbot_default_agent: None,
             read_limiter,
             write_limiter,
             limits,
         }
+    }
+
+    /// Durable store for agent model routing (file-backed in the hub).
+    pub fn with_assignment_store(mut self, assignments: Arc<dyn AssignmentStore>) -> Self {
+        self.assignments = assignments;
+        self
     }
 
     /// Agent used when an OpenBot task omits the agent id (Portal payloads do).
@@ -296,11 +305,9 @@ async fn authorize(State(state): State<RemoteState>, mut request: Request, next:
 
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
-    let idempotency_key = request
-        .headers()
-        .get("idempotency-key")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.to_string());
+    // The Idempotency-Key is caller-supplied and may itself be sensitive, so
+    // only its presence is recorded, never its value.
+    let idempotent = request.headers().contains_key("idempotency-key");
     request.extensions_mut().insert(principal.clone());
     let started = Instant::now();
     let response = next.run(request).await;
@@ -313,7 +320,7 @@ async fn authorize(State(state): State<RemoteState>, mut request: Request, next:
         "path": path,
         "status": status,
         "durationMs": started.elapsed().as_millis() as u64,
-        "idempotencyKey": idempotency_key,
+        "idempotent": idempotent,
     }));
     response
 }
@@ -467,6 +474,13 @@ pub fn fingerprint(route: &str, body: &[u8]) -> u64 {
     hash
 }
 
+/// One token's key on one exact route. Two providers, two agents or two
+/// devices can never replay each other's receipt, and a failed request frees
+/// its key because the store entry is released on error.
+fn reservation_key(principal: &ScopedPrincipal, route: &str, header_key: &str) -> String {
+    format!("{}\u{1f}{}\u{1f}{}", principal.token_id, route, header_key)
+}
+
 fn idempotency_key(headers: &HeaderMap) -> Result<String, ApiError> {
     match headers
         .get("idempotency-key")
@@ -586,8 +600,13 @@ async fn local_ai_status(
         .into_iter()
         .filter(|scope| principal.has(*scope))
         .collect();
+    let assignments = state.assignments.list();
     Ok(Json(portal::status(
-        &snapshots, &telemetry, &granted, sessions,
+        &snapshots,
+        &telemetry,
+        &granted,
+        sessions,
+        &assignments,
     )))
 }
 
@@ -646,20 +665,23 @@ async fn provider_model_operation(
     let principal = principal_of(&request)?;
     require(&principal, Scope::LocalAiManage)?;
     let adapter = state.provider(&provider_id)?;
-    let key = idempotency_key(request.headers())?;
-    let (method, body) = (
-        request.method().to_string(),
-        axum::body::to_bytes(request.into_body(), state.limits.max_body_bytes)
-            .await
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "body_too_large",
-                    "request body exceeds the configured limit",
-                )
-            })?,
+    let header_key = idempotency_key(request.headers())?;
+    let body = axum::body::to_bytes(request.into_body(), state.limits.max_body_bytes)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                "request body exceeds the configured limit",
+            )
+        })?;
+    // The route carries the provider and the operation so the same key cannot
+    // replay an Ollama receipt for an LM Studio request.
+    let route = format!(
+        "/v1/local-ai/providers/{}/models/{operation}",
+        adapter.kind().id()
     );
-    let route = format!("{method} {}:{operation}", "/v1/local-ai/providers");
+    let key = reservation_key(&principal, &route, &header_key);
     let print = fingerprint(&route, &body);
     let parsed = parse_body(&body, &state.limits)?;
     let model = text_field_any(&parsed, &["model", "modelId"])?.to_string();
@@ -740,9 +762,16 @@ async fn provider_model_operation(
             )
             .with_extra(json!(plan)));
         }
-        let result = state
+        let result = match state
             .bounded(async { adapter.load(&model, target).await })
-            .await?;
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                state.idempotency.release(&key);
+                return Err(error);
+            }
+        };
         let action = format!("load:{}:{model}", adapter.kind().id());
         let mut body = portal::receipt(
             &action,
@@ -763,12 +792,20 @@ async fn provider_model_operation(
     }
 
     let result = match operation.as_str() {
-        "unload" => {
-            state
-                .bounded(async { adapter.unload(&model).await })
-                .await?
-        }
-        "pull" => state.bounded(async { adapter.pull(&model).await }).await?,
+        "unload" => match state.bounded(async { adapter.unload(&model).await }).await {
+            Ok(value) => value,
+            Err(error) => {
+                state.idempotency.release(&key);
+                return Err(error);
+            }
+        },
+        "pull" => match state.bounded(async { adapter.pull(&model).await }).await {
+            Ok(value) => value,
+            Err(error) => {
+                state.idempotency.release(&key);
+                return Err(error);
+            }
+        },
         other => {
             state.idempotency.release(&key);
             return Err(ApiError::not_found(format!("unknown operation {other}")));
@@ -826,7 +863,7 @@ async fn cancel_operation(
 ) -> Result<Json<Value>, ApiError> {
     let principal = principal_of(&request)?;
     require(&principal, Scope::LocalAiManage)?;
-    let key = idempotency_key(request.headers())?;
+    let header_key = idempotency_key(request.headers())?;
     let body = axum::body::to_bytes(request.into_body(), state.limits.max_body_bytes)
         .await
         .map_err(|_| {
@@ -843,7 +880,12 @@ async fn cancel_operation(
         .and_then(|value| value.as_str())
         .unwrap_or("cancel");
     let adapter = state.provider(&provider_id)?;
-    let print = fingerprint("/v1/local-ai/operations/:id/cancel", &body);
+    let route = format!(
+        "/v1/local-ai/operations/{operation_id}/cancel:{}",
+        adapter.kind().id()
+    );
+    let key = reservation_key(&principal, &route, &header_key);
+    let print = fingerprint(&route, &body);
     match state.idempotency.reserve(&key, print) {
         Reservation::Replay { status: _, body } => return Ok(Json(body)),
         Reservation::Conflict(message) => {
@@ -895,7 +937,7 @@ async fn assign_agent_model(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let principal = principal_of(&request)?;
     require(&principal, Scope::LocalAiManage)?;
-    let key = idempotency_key(request.headers())?;
+    let header_key = idempotency_key(request.headers())?;
     let body = axum::body::to_bytes(request.into_body(), state.limits.max_body_bytes)
         .await
         .map_err(|_| {
@@ -910,7 +952,12 @@ async fn assign_agent_model(
     let model = text_field_any(&parsed, &["model", "modelId"])?.to_string();
     let confirmed = bool_field_any(&parsed, &["confirm", "confirmed"]);
     let adapter = state.provider(&provider_id)?;
-    let print = fingerprint(&format!("/v1/local-ai/agents/{agent_id}/model"), &body);
+    let route = format!(
+        "/v1/local-ai/agents/{agent_id}/model:{}",
+        adapter.kind().id()
+    );
+    let key = reservation_key(&principal, &route, &header_key);
+    let print = fingerprint(&route, &body);
     match state.idempotency.reserve(&key, print) {
         Reservation::Replay { status: _, body } => return Ok((StatusCode::OK, Json(body))),
         Reservation::Conflict(message) => {
@@ -966,9 +1013,33 @@ async fn assign_agent_model(
             "set confirmed:true to move an agent onto a different model",
         ));
     }
-    let result = state
+    let result = match state
         .bounded(async { adapter.load(&model, gpu).await })
-        .await?;
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            state.idempotency.release(&key);
+            return Err(error);
+        }
+    };
+    // Only report the routing as applied once it is actually stored.
+    let assignment = AgentAssignment::new(
+        agent_id.clone(),
+        adapter.kind().id(),
+        model.clone(),
+        plan.target_gpu,
+    );
+    if let Err(error) = state.assignments.put(assignment.clone()) {
+        state.idempotency.release(&key);
+        state.audit.record(json!({
+            "event": "assignment_persist_failed",
+            "deviceId": principal.device_id,
+            "agentId": agent_id,
+            "model": model,
+        }));
+        return Err(ApiError::from(error));
+    }
     let mut value = portal::receipt(
         &format!("assign:{agent_id}:{model}"),
         "completed",
@@ -977,12 +1048,14 @@ async fn assign_agent_model(
     );
     if let Some(object) = value.as_object_mut() {
         object.insert("agentId".into(), json!(agent_id));
-        object.insert("provider".into(), json!(provider_id));
+        object.insert("provider".into(), json!(adapter.kind().id()));
         object.insert("model".into(), json!(model));
         object.insert("modelId".into(), json!(model));
         object.insert("gpu".into(), json!(plan.target_gpu));
         object.insert("vram".into(), json!(plan));
         object.insert("result".into(), result);
+        object.insert("assignment".into(), json!(assignment));
+        object.insert("applied".into(), json!(true));
     }
     state.idempotency.complete(&key, print, 200, value.clone());
     Ok((StatusCode::OK, Json(value)))
@@ -1004,7 +1077,7 @@ async fn opencode_task(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let principal = principal_of(&request)?;
     require(&principal, Scope::AgentsRun)?;
-    let key = idempotency_key(request.headers())?;
+    let header_key = idempotency_key(request.headers())?;
     let body = axum::body::to_bytes(request.into_body(), state.limits.max_body_bytes)
         .await
         .map_err(|_| {
@@ -1014,7 +1087,9 @@ async fn opencode_task(
                 "request body exceeds the configured limit",
             )
         })?;
-    let print = fingerprint("/v1/agents/opencode/tasks", &body);
+    let route = "/v1/agents/opencode/tasks";
+    let key = reservation_key(&principal, route, &header_key);
+    let print = fingerprint(route, &body);
     match state.idempotency.reserve(&key, print) {
         Reservation::Replay { status, body } => return Ok((status_code(status), Json(body))),
         Reservation::Conflict(message) => {
@@ -1074,8 +1149,10 @@ async fn opencode_cancel(
 ) -> Result<Json<Value>, ApiError> {
     let principal = principal_of(&request)?;
     require(&principal, Scope::AgentsRun)?;
-    let key = idempotency_key(request.headers())?;
-    let print = fingerprint(&format!("/v1/agents/opencode/tasks/{task_id}/cancel"), b"");
+    let header_key = idempotency_key(request.headers())?;
+    let route = format!("/v1/agents/opencode/tasks/{task_id}/cancel");
+    let key = reservation_key(&principal, &route, &header_key);
+    let print = fingerprint(&route, b"");
     match state.idempotency.reserve(&key, print) {
         Reservation::Replay { status: _, body } => return Ok(Json(body)),
         Reservation::Conflict(message) => {
@@ -1128,7 +1205,7 @@ async fn openbot_task(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let principal = principal_of(&request)?;
     require(&principal, Scope::AgentsRun)?;
-    let key = idempotency_key(request.headers())?;
+    let header_key = idempotency_key(request.headers())?;
     let body = axum::body::to_bytes(request.into_body(), state.limits.max_body_bytes)
         .await
         .map_err(|_| {
@@ -1138,7 +1215,9 @@ async fn openbot_task(
                 "request body exceeds the configured limit",
             )
         })?;
-    let print = fingerprint("/v1/agents/openbot/tasks", &body);
+    let route = "/v1/agents/openbot/tasks";
+    let key = reservation_key(&principal, route, &header_key);
+    let print = fingerprint(route, &body);
     match state.idempotency.reserve(&key, print) {
         Reservation::Replay { status, body } => return Ok((status_code(status), Json(body))),
         Reservation::Conflict(message) => {
@@ -1385,6 +1464,7 @@ impl McpBackend for RemoteState {
             prompt: prompt.to_string(),
             title: None,
             model: None,
+            provider: None,
         };
         let prepared = self.opencode.prepare_for_request(request)?;
         self.opencode.submit(prepared).await

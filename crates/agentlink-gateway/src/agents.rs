@@ -83,6 +83,9 @@ pub struct OpenCodeTaskRequest {
     pub title: Option<String>,
     #[serde(default, alias = "modelId")]
     pub model: Option<String>,
+    /// Required with `model` when the caller pins the session model.
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +94,7 @@ pub struct OpenCodeTask {
     pub prompt: String,
     pub title: Option<String>,
     pub model: Option<String>,
+    pub provider: Option<String>,
 }
 
 #[async_trait]
@@ -151,11 +155,36 @@ impl HttpOpenCode {
                 return Err(GatewayError::BadRequest("invalid model".into()));
             }
         }
+        // OpenCode needs a provider for a pinned model; refuse half a pair
+        // rather than silently ignoring the model.
+        match (&request.model, &request.provider) {
+            (Some(_), None) => {
+                return Err(GatewayError::BadRequest(
+                    "provider is required when modelId is set".into(),
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(GatewayError::BadRequest(
+                    "modelId is required when provider is set".into(),
+                ))
+            }
+            (Some(_), Some(provider))
+                if provider.is_empty()
+                    || provider.len() > 128
+                    || !provider.chars().all(|ch| {
+                        ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/')
+                    }) =>
+            {
+                return Err(GatewayError::BadRequest("invalid provider".into()))
+            }
+            _ => {}
+        }
         Ok(OpenCodeTask {
             workspace,
             prompt: request.prompt,
             title: request.title,
             model: request.model,
+            provider: request.provider,
         })
     }
 }
@@ -186,10 +215,20 @@ impl OpenCodeApi for HttpOpenCode {
     }
 
     async fn submit(&self, task: OpenCodeTask) -> Result<Value, GatewayError> {
-        let create_body = json!({
+        let mut create_body = json!({
             "title": task.title.clone().unwrap_or_else(|| "Agent Link task".into()),
             "location": { "directory": task.workspace.to_string_lossy().to_string() },
         });
+        if let (Some(model), Some(provider)) = (&task.model, &task.provider) {
+            // The v2 create-session schema takes the model as
+            // `{ id, providerID }`; the prompt endpoint has no model field.
+            if let Some(object) = create_body.as_object_mut() {
+                object.insert(
+                    "model".into(),
+                    json!({ "id": model, "providerID": provider }),
+                );
+            }
+        }
         let created = self
             .http
             .send(
@@ -571,6 +610,7 @@ mod tests {
             prompt: "hello".into(),
             title: None,
             model: None,
+            provider: None,
         };
         assert!(matches!(
             api.prepare(request),
@@ -598,7 +638,8 @@ mod tests {
                 workspace: root.to_string_lossy().to_string(),
                 prompt: "Review the diff".into(),
                 title: Some("t".into()),
-                model: Some("lmstudio/qwen".into()),
+                model: Some("qwen".into()),
+                provider: Some("lmstudio".into()),
             })
             .unwrap();
         let result = api.submit(task).await.unwrap();
@@ -606,6 +647,88 @@ mod tests {
         let calls = stub.calls.lock().unwrap().clone();
         assert_eq!(calls[0], "http://127.0.0.1:4096/api/session");
         assert_eq!(calls[1], "http://127.0.0.1:4096/api/session/ses_42/prompt");
+    }
+
+    #[derive(Default)]
+    struct RecordingHttp {
+        bodies: Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for RecordingHttp {
+        async fn send(
+            &self,
+            request: HttpRequest,
+        ) -> Result<crate::http_client::HttpResponse, GatewayError> {
+            if let Some(body) = &request.body {
+                self.bodies.lock().unwrap().push((
+                    request.url.clone(),
+                    serde_json::from_slice(body).unwrap_or(Value::Null),
+                ));
+            }
+            Ok(crate::http_client::HttpResponse {
+                status: 200,
+                content_type: Some("application/json".into()),
+                body: serde_json::to_vec(&json!({"data": {"id": "ses_9"}})).unwrap(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_sends_a_pinned_model_on_session_create() {
+        let root = temp_root("opencode-model");
+        let http = Arc::new(RecordingHttp::default());
+        let api = HttpOpenCode::new(
+            http.clone(),
+            "http://127.0.0.1:4096",
+            vec![root.clone()],
+            4096,
+        );
+        let task = api
+            .prepare(OpenCodeTaskRequest {
+                workspace: root.to_string_lossy().to_string(),
+                prompt: "Use the pinned model".into(),
+                title: None,
+                model: Some("qwen3.8-27b".into()),
+                provider: Some("lmstudio".into()),
+            })
+            .unwrap();
+        api.submit(task).await.unwrap();
+        let bodies = http.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(
+            bodies[0].1["model"],
+            json!({"id": "qwen3.8-27b", "providerID": "lmstudio"})
+        );
+        // The prompt endpoint has no model field; only text is sent.
+        assert_eq!(bodies[1].1, json!({"text": "Use the pinned model"}));
+    }
+
+    #[tokio::test]
+    async fn opencode_refuses_half_a_model_selection() {
+        let root = temp_root("opencode-half-model");
+        let api = HttpOpenCode::new(
+            Arc::new(RecordingHttp::default()),
+            "http://127.0.0.1:4096",
+            vec![root.clone()],
+            4096,
+        );
+        let base = |model: Option<&str>, provider: Option<&str>| OpenCodeTaskRequest {
+            workspace: root.to_string_lossy().to_string(),
+            prompt: "work".into(),
+            title: None,
+            model: model.map(str::to_string),
+            provider: provider.map(str::to_string),
+        };
+        assert!(matches!(
+            api.prepare(base(Some("qwen"), None)),
+            Err(GatewayError::BadRequest(_))
+        ));
+        assert!(matches!(
+            api.prepare(base(None, Some("lmstudio"))),
+            Err(GatewayError::BadRequest(_))
+        ));
+        assert!(api.prepare(base(Some("qwen"), Some("lmstudio"))).is_ok());
     }
 
     #[tokio::test]

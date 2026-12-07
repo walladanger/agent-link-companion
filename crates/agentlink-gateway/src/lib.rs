@@ -43,6 +43,7 @@
 
 mod agent;
 mod agents;
+mod assignments;
 mod audit;
 mod auth;
 mod error;
@@ -71,6 +72,9 @@ pub use agent::{
 pub use agents::{
     resolve_workspace, HttpOpenBot, HttpOpenCode, OpenBotApi, OpenBotPolicy, OpenBotTask,
     OpenBotTaskRequest, OpenCodeApi, OpenCodeTask, OpenCodeTaskRequest,
+};
+pub use assignments::{
+    AgentAssignment, AssignmentStore, FileAssignmentStore, MemoryAssignmentStore,
 };
 pub use audit::AuditLog;
 pub use auth::{Authenticator, DeviceIdentity, MapAuthenticator};
