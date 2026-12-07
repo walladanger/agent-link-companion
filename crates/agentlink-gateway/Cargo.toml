@@ -24,4 +24,5 @@ uuid = { version = "=1.20.0", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "=3.23.0"
+tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = { version = "=0.26.2", default-features = false, features = ["connect"] }

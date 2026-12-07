@@ -1002,6 +1002,11 @@ fn error_response(err: GatewayError) -> Response {
         GatewayError::PtyUnavailable => StatusCode::NOT_IMPLEMENTED,
         GatewayError::Agent(_) => StatusCode::BAD_GATEWAY,
         GatewayError::Paused => StatusCode::SERVICE_UNAVAILABLE,
+        GatewayError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+        GatewayError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        GatewayError::Conflict(_) => StatusCode::CONFLICT,
+        GatewayError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
+        GatewayError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         GatewayError::Io(_) | GatewayError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let body = match &err {
@@ -1020,6 +1025,11 @@ fn error_response(err: GatewayError) -> Response {
         }),
         GatewayError::Unauthorized => json!({"error": "unauthorized"}),
         GatewayError::Paused => json!({"error": "paused"}),
+        GatewayError::Timeout(message) => json!({"error": "timeout", "message": message}),
+        GatewayError::TooLarge(message) => json!({"error": "too_large", "message": message}),
+        GatewayError::Conflict(message) => json!({"error": "conflict", "message": message}),
+        GatewayError::Unsupported(message) => json!({"error": "unsupported", "message": message}),
+        GatewayError::Unavailable(message) => json!({"error": "unavailable", "message": message}),
         GatewayError::Io(_) | GatewayError::Internal(_) => json!({"error": "internal"}),
     };
     (status, Json(body)).into_response()
