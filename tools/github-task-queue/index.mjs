@@ -54,7 +54,8 @@ function closeIssue(repo, number) {
 
 function runOpencode(message) {
   const { spawnSync } = require("node:child_process");
-  const r = spawnSync("opencode.cmd", ["run", "--auto", message], { encoding: "utf8", timeout: 180000, shell: true });
+  const model = process.env.OPENCODE_DEFAULT_MODEL || "lmstudio/qwen3.8-27b";
+  const r = spawnSync("opencode.cmd", ["run", "--auto", "--model", model, message], { encoding: "utf8", timeout: 180000, shell: true });
   return (r.stdout || "") + (r.stderr ? "\n--- stderr ---\n" + r.stderr : "");
 }
 

@@ -256,3 +256,30 @@ not be pushed to a release branch:
 - Formatting the workspace also normalized a few pre-existing lines in
   `agentlink-deps`, `agentlink-reach` and `agentlink-security` tests so that the
   required `cargo fmt --all -- --check` passes on this rustfmt version.
+
+## Re-verification (this session, 2026-12-07)
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --workspace --all-targets` | pass, 0 warnings |
+| `cargo test --workspace` | pass — all suites (17+9+16+1+10+9+54+14+31+3+3+9+10+7+9+9+26+4+12+70+1+3+9 …), no failures; `remote_gateway.rs` 26 passed, 1 ignored |
+| Hardware probe (`nvidia-smi`) | 2× RTX 3090 (24 GB each, idle), 1× RTX 4070 (12 GB, ~2.6 GB in use), Ryzen 7 7800X3D (8c/16t), 63.1 GB RAM |
+| Live providers | LM Studio `:1234` up (`qwen3.8-27b` loaded @ 8192 ctx); Ollama `:11434` up (`qwen3.8:27b`, `qwen4:35b-a3b-q4_K_M`); OpenCodex `:10100` up (multi-provider); llama.cpp `:8080` down; Unsloth `:8888` down |
+
+### OpenCode model context (priority 2)
+
+Root cause confirmed: LM Studio serves `qwen3.8-27b` at `loaded_context_length=8192`
+(`max_context_length=262144`), while OpenCode's build prompt is ~10k tokens, so
+`opencode run` fails with `exceeds the available context size (8192 tokens)`.
+
+Fix (code): `tools/opencode-mcp-server/index.mjs` and `tools/github-task-queue/index.mjs`
+now honor `OPENCODE_DEFAULT_MODEL` (default `lmstudio/qwen3.8-27b`) and pass `--model`.
+Fix (runtime): reload the model at >= 16k context — `lms load qwen3.8-27b --context-length 32768 --gpu max -y`
+(estimate 22.15 GiB, fits an idle 3090). `lms` at `%USERPROFILE%\.lmstudio\bin\lms.exe`.
+
+### Blockers (unchanged)
+
+- Secure MCP Tunnel: user must create the OpenAI tunnel and provide `tunnel_id` +
+  runtime key before `tunnel-client init/doctor/run` and ChatGPT verification.
+- No live cellular/external-network round trip; Android debug APK not installed on device.

@@ -6,6 +6,9 @@ import { redact } from "./redact.mjs";
 
 const OPENCODE_BIN = process.env.OPENCODE_BIN || "opencode.cmd";
 const OPENCODE_CWD = process.env.OPENCODE_CWD || process.cwd();
+// Default model for `opencode_run`. Local models must be loaded at >= 12k context
+// (LM Studio defaults to 8192, which fails OpenCode's ~10k-token build prompt).
+const OPENCODE_DEFAULT_MODEL = process.env.OPENCODE_DEFAULT_MODEL || "lmstudio/qwen3.8-27b";
 
 const TASK_STORE = process.env.GTQ_TASK_STORE || join(homedir(), ".agentlink", "tasks.json");
 function readTaskStore() {
@@ -86,6 +89,7 @@ async function handle(message) {
           if (typeof args.message !== "string" || !args.message.trim()) throw new Error("message required");
           const cliArgs = ["run", "--auto"];
           if (args.model) cliArgs.push("--model", args.model);
+          else if (OPENCODE_DEFAULT_MODEL) cliArgs.push("--model", OPENCODE_DEFAULT_MODEL);
           if (args.agent) cliArgs.push("--agent", args.agent);
           if (args.format) cliArgs.push("--format", args.format);
           cliArgs.push(args.message);

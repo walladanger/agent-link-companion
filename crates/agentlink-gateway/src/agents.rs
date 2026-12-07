@@ -570,11 +570,9 @@ mod tests {
         let root = temp_root("workspace");
         let inside = root.join("apps");
         assert!(resolve_workspace(std::slice::from_ref(&root), &inside.to_string_lossy()).is_ok());
+        let escape = root.join("..").join("..");
         assert!(matches!(
-            resolve_workspace(
-                std::slice::from_ref(&root),
-                &format!("{}\\..\\..", root.to_string_lossy())
-            ),
+            resolve_workspace(std::slice::from_ref(&root), &escape.to_string_lossy()),
             Err(GatewayError::Forbidden(_))
         ));
         assert!(matches!(
@@ -606,7 +604,7 @@ mod tests {
             4096,
         );
         let request = OpenCodeTaskRequest {
-            workspace: format!("{}\\..\\..", root.to_string_lossy()),
+            workspace: root.join("..").join("..").to_string_lossy().into_owned(),
             prompt: "hello".into(),
             title: None,
             model: None,
