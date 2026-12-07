@@ -280,6 +280,7 @@ fn random_token() -> Result<String, GatewayError> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+#[cfg(windows)]
 fn system_binary(name: &str) -> std::path::PathBuf {
     match std::env::var("SystemRoot") {
         Ok(root) if !root.is_empty() => std::path::Path::new(&root).join("System32").join(name),
@@ -361,7 +362,7 @@ fn verify_owner_only(path: &std::path::Path) -> Result<(), GatewayError> {
                 "owner key file {path:?} is readable by group or others (mode {mode:o}); refusing to use it"
             )));
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(windows)]
     {
