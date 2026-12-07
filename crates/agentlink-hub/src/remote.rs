@@ -51,6 +51,38 @@ fn env_or(name: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Directory the support bridge writes its record and keys into.
+fn openbot_support_dir() -> PathBuf {
+    std::env::var("OPENBOT_SUPPORT_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("APPDATA")
+                .ok()
+                .map(|appdata| PathBuf::from(appdata).join("OpenBotSupportBridge"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Read the bridge's published origin and owner-only key.
+///
+/// The bridge writes `http-bridge.json` `{origin, pid, version}` when it
+/// serves, so the hub does not have to guess a port.
+pub fn discover_openbot(support_dir: &Path) -> (Option<String>, Option<String>) {
+    let origin = std::fs::read_to_string(support_dir.join("http-bridge.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("origin")
+                .and_then(|origin| origin.as_str())
+                .map(str::to_string)
+        })
+        .filter(|origin| origin.starts_with("http://127.0.0.1:"));
+    let token = read_secret_file(&support_dir.join("http-bridge.key"));
+    (origin, token)
+}
+
 fn read_secret_file(path: &Path) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
@@ -86,9 +118,11 @@ pub fn from_env(paths: &Paths, remote_port: u16, allowed_roots: &[String]) -> Re
         .ok()
         .filter(|value| !value.is_empty());
 
+    let (discovered_origin, discovered_token) = discover_openbot(&openbot_support_dir());
     let openbot_token = std::env::var("AGENTLINK_OPENBOT_BRIDGE_TOKEN_FILE")
         .ok()
-        .and_then(|path| read_secret_file(Path::new(&path)));
+        .and_then(|path| read_secret_file(Path::new(&path)))
+        .or(discovered_token);
 
     let workspace_roots = if allowed_roots.is_empty() {
         std::env::var("USERPROFILE")
@@ -110,7 +144,11 @@ pub fn from_env(paths: &Paths, remote_port: u16, allowed_roots: &[String]) -> Re
         llamacpp_key,
         opencode_url: env_or("AGENTLINK_OPENCODE_URL", "http://127.0.0.1:4096"),
         opencode_password,
-        openbot_url: env_or("AGENTLINK_OPENBOT_BRIDGE_URL", "http://127.0.0.1:8788"),
+        openbot_url: std::env::var("AGENTLINK_OPENBOT_BRIDGE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or(discovered_origin)
+            .unwrap_or_else(|| "http://127.0.0.1:8788".to_string()),
         openbot_token,
         openbot_opt_in: matches!(
             std::env::var("AGENTLINK_OPENBOT_OPT_IN").as_deref(),

@@ -106,3 +106,25 @@ async fn refuses_a_non_loopback_listener() {
     let error = remote::start(settings, &log_dir, rx).await.err().unwrap();
     assert!(error.contains("non-loopback"), "{error}");
 }
+
+#[test]
+fn discovers_the_support_bridge_record_and_key() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("http-bridge.json"),
+        r#"{"origin":"http://127.0.0.1:53421","pid":1,"version":"0.2.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("http-bridge.key"), "a".repeat(64)).unwrap();
+    let (origin, token) = remote::discover_openbot(dir.path());
+    assert_eq!(origin.as_deref(), Some("http://127.0.0.1:53421"));
+    assert_eq!(token.as_deref(), Some("a".repeat(64).as_str()));
+
+    // A LAN or file origin in the record is refused, not trusted.
+    std::fs::write(
+        dir.path().join("http-bridge.json"),
+        r#"{"origin":"http://192.168.1.50:53421"}"#,
+    )
+    .unwrap();
+    assert_eq!(remote::discover_openbot(dir.path()).0, None);
+}
