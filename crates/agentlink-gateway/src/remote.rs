@@ -1414,6 +1414,14 @@ impl McpBackend for RemoteState {
 
 // --- Router -----------------------------------------------------------------
 
+async fn health() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "service": "agent-link-v1",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
 pub fn router(state: RemoteState) -> Router {
     let api = Router::new()
         .route("/v1/local-ai/status", get(local_ai_status))
@@ -1454,7 +1462,11 @@ pub fn router(state: RemoteState) -> Router {
         )
         .route("/v1/mcp", post(mcp_endpoint))
         .with_state(state.clone());
-    api.layer(middleware::from_fn_with_state(state, authorize))
+    // `/v1/health` is the only unauthenticated route: it carries no device,
+    // host or model data and lets a tunnel probe tell "up" from "paused".
+    Router::new()
+        .route("/v1/health", get(health))
+        .merge(api.layer(middleware::from_fn_with_state(state, authorize)))
 }
 
 pub async fn serve_loopback(

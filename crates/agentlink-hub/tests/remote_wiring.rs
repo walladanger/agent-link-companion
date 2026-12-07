@@ -63,6 +63,10 @@ async fn starts_a_live_loopback_listener_that_requires_the_owner_key() {
     let key = std::fs::read_to_string(&started.key_file).unwrap();
     let base = format!("http://{}", started.listen);
 
+    let (status, body) = get(&format!("{base}/v1/health"), None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true);
+
     // The listener answers before any credential: 401, not a connection error.
     let (status, body) = get(&format!("{base}/v1/local-ai/status"), None).await;
     assert_eq!(status, 401, "{body}");
