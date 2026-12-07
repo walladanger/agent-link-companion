@@ -42,6 +42,15 @@ pub fn resolve_workspace(roots: &[PathBuf], requested: &str) -> Result<PathBuf, 
     if requested.contains('\0') || requested.contains('\n') || requested.contains('\r') {
         return Err(GatewayError::BadRequest("invalid workspace".into()));
     }
+    // Reject parent traversal regardless of separator, so a Windows-style
+    // `\..\` (backslash) and a Unix-style `..` are both denied before any
+    // canonicalisation. `Path::components` below only recognises the native
+    // separator, so this closes the cross-separator gap on non-Windows builds.
+    if requested.split(['/', '\\']).any(|part| part == "..") {
+        return Err(GatewayError::Forbidden(
+            "workspace path traversal is not allowed".into(),
+        ));
+    }
     let candidate = PathBuf::from(requested);
     if candidate
         .components()
@@ -586,6 +595,12 @@ mod tests {
         ));
         assert!(matches!(
             resolve_workspace(std::slice::from_ref(&root), "relative/../escape"),
+            Err(GatewayError::Forbidden(_))
+        ));
+        // Cross-separator traversal: a backslash `..` must be rejected even on
+        // platforms where backslash is not the native separator.
+        assert!(matches!(
+            resolve_workspace(std::slice::from_ref(&root), r"C:\foo\..\..\bar"),
             Err(GatewayError::Forbidden(_))
         ));
         assert!(matches!(
