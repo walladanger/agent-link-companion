@@ -367,23 +367,12 @@ fn verify_owner_only(path: &std::path::Path) -> Result<(), GatewayError> {
     #[cfg(windows)]
     {
         let sid = current_user_sid()?;
-        let script = "$ErrorActionPreference='Stop'; $acl=Get-Acl -LiteralPath $env:AGENTLINK_ACL_TARGET; foreach($rule in $acl.Access){ if($rule.AccessControlType -eq 'Allow'){ $s=$rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value; if($s -ne $env:AGENTLINK_ACL_OWNER -and $s -ne 'S-1-5-18' -and $s -ne 'S-1-5-32-544'){ exit 12 } } }";
-        let powershell = system_binary("WindowsPowerShell\\v1.0\\powershell.exe");
-        let output = std::process::Command::new(&powershell)
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("AGENTLINK_ACL_TARGET", path)
-            .env("AGENTLINK_ACL_OWNER", &sid)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|error| {
-                GatewayError::Internal(format!("owner key ACL: cannot verify permissions: {error}"))
-            })?;
-        if !output.status.success() {
-            return Err(GatewayError::Internal(format!(
-                "owner key file {path:?} is readable beyond the owner; refusing to use it"
-            )));
-        }
-        Ok(())
+        let sddl = read_dacl_sddl(path)?;
+        dacl_grants_only(&sddl, &sid).map_err(|ace| {
+            GatewayError::Internal(format!(
+                "owner key file {path:?} is readable beyond the owner ({ace}); refusing to use it"
+            ))
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -392,6 +381,112 @@ fn verify_owner_only(path: &std::path::Path) -> Result<(), GatewayError> {
             "owner key permissions cannot be verified on this platform".into(),
         ))
     }
+}
+
+/// Read the file's DACL as SDDL through `icacls /save`.
+///
+/// `icacls` is the same tool used to restrict the key, it prints raw SIDs and
+/// aliases (not localised account names), and it needs no PowerShell module
+/// autoloading, so the result does not depend on the caller's environment.
+#[cfg(windows)]
+fn read_dacl_sddl(path: &std::path::Path) -> Result<String, GatewayError> {
+    let icacls = system_binary("icacls.exe");
+    let out_file = std::env::temp_dir().join(format!(
+        "agentlink-acl-{}.sddl",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let output = std::process::Command::new(&icacls)
+        .arg(path)
+        .arg("/save")
+        .arg(&out_file)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| {
+            GatewayError::Internal(format!("owner key ACL: icacls unavailable: {error}"))
+        })?;
+    let saved = std::fs::read(&out_file);
+    let _ = std::fs::remove_file(&out_file);
+    if !output.status.success() {
+        return Err(GatewayError::Internal(format!(
+            "owner key ACL: icacls /save exited with {}; refusing to trust the key file",
+            output.status
+        )));
+    }
+    let bytes = saved.map_err(|error| {
+        GatewayError::Internal(format!("owner key ACL: cannot read the saved ACL: {error}"))
+    })?;
+    Ok(decode_icacls_save(&bytes))
+}
+
+/// `icacls /save` writes UTF-16LE (no BOM on current Windows); accept a BOM
+/// or plain UTF-8 as well.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_icacls_save(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
+    if bytes.len() >= 2 && bytes[1] == 0 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+/// Check the saved DACL: every ACE that grants access must name the current
+/// user, SYSTEM or the Administrators group. Returns the offending ACE (or a
+/// reason) so the refusal is diagnosable; unknown ACE kinds, unknown
+/// aliases such as Everyone (`WD`), Users (`BU`) or Authenticated Users
+/// (`AU`), and a missing (NULL) DACL are all refused. Deny ACEs only narrow
+/// access and are ignored.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dacl_grants_only(saved: &str, user_sid: &str) -> Result<(), String> {
+    // `icacls /save` prints the file name on the first line, then the SDDL.
+    let sddl = saved
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .nth(1)
+        .ok_or_else(|| "no ACL was saved".to_string())?;
+    let dacl = sddl
+        .find("D:")
+        .map(|start| &sddl[start + 2..])
+        .ok_or_else(|| "no DACL present (everyone has access)".to_string())?;
+    // Stop at a SACL section if one follows the DACL.
+    let dacl = dacl.split("S:").next().unwrap_or(dacl);
+    let mut rest = dacl.find('(').map(|start| &dacl[start..]).unwrap_or("");
+    while let Some(open) = rest.find('(') {
+        let close = rest[open..]
+            .find(')')
+            .map(|end| open + end)
+            .ok_or_else(|| "malformed ACE".to_string())?;
+        let ace = &rest[open + 1..close];
+        rest = &rest[close + 1..];
+        let fields: Vec<&str> = ace.split(';').collect();
+        let kind = fields.first().copied().unwrap_or_default();
+        match kind {
+            // Deny, audit and alarm entries never widen access.
+            "D" | "OD" | "XD" | "ZD" | "AU" | "AL" | "OU" | "OL" | "XU" | "ML" | "RA" | "SP" => {
+                continue
+            }
+            "A" | "OA" | "XA" | "ZA" => {}
+            _ => return Err(format!("unrecognised ACE ({ace})")),
+        }
+        let trustee = fields.get(5).copied().unwrap_or_default();
+        let trusted = match trustee {
+            "SY" | "BA" => true,
+            other => {
+                other.eq_ignore_ascii_case("S-1-5-18")
+                    || other.eq_ignore_ascii_case("S-1-5-32-544")
+                    || other.eq_ignore_ascii_case(user_sid)
+            }
+        };
+        if !trusted {
+            return Err(format!("allow ACE for {trustee}"));
+        }
+    }
+    Ok(())
 }
 
 fn write_owner_only(path: &std::path::Path, token: &str) -> Result<(), GatewayError> {
@@ -537,9 +632,12 @@ mod owner_key_permission_tests {
             .status()
             .unwrap();
         assert!(status.success(), "fixture must add the Everyone ACE");
+        let refusal = OwnerKeyAuthenticator::from_file(&path)
+            .unwrap_err()
+            .to_string();
         assert!(
-            OwnerKeyAuthenticator::from_file(&path).is_err(),
-            "a world-readable key must be refused"
+            refusal.contains("readable beyond the owner") && refusal.contains("WD"),
+            "a world-readable key must be refused for the Everyone ACE, got: {refusal}"
         );
         assert!(OwnerKeyAuthenticator::load_or_create(&path).is_err());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -549,13 +647,28 @@ mod owner_key_permission_tests {
     #[tokio::test]
     async fn refuses_a_key_that_inherits_foreign_aces() {
         let path = temp_key("inherited");
+        // Give the directory an inheritable ACE for Authenticated Users, so a
+        // plain write below it inherits a foreign grant on any machine.
+        let icacls = system_binary("icacls.exe");
+        let status = std::process::Command::new(&icacls)
+            .args([
+                path.parent().unwrap().to_string_lossy().as_ref(),
+                "/grant",
+                "*S-1-5-11:(OI)(CI)(R)",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture must add the inheritable ACE");
         let raw = "b".repeat(64);
         std::fs::write(&path, format!("{raw}\n")).unwrap();
-        // A plain write inherits the parent ACL, which includes sandbox groups.
         assert!(
             OwnerKeyAuthenticator::from_file(&path).is_err(),
             "an inherited, non-owner-only key must be refused"
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[cfg(unix)]
@@ -567,5 +680,72 @@ mod owner_key_permission_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(OwnerKeyAuthenticator::from_file(&path).is_err());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod dacl_parser_tests {
+    use super::{dacl_grants_only, decode_icacls_save};
+
+    const USER: &str = "S-1-5-21-1-2-3-1001";
+
+    fn saved(sddl: &str) -> String {
+        format!("v1-api.key\r\n{sddl}\r\n\r\n")
+    }
+
+    #[test]
+    fn owner_system_and_administrators_pass() {
+        let sddl = saved("D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)");
+        assert!(dacl_grants_only(&sddl, USER).is_ok());
+        let lowercase = saved("D:P(A;;FA;;;s-1-5-21-1-2-3-1001)(A;;FA;;;S-1-5-18)");
+        assert!(dacl_grants_only(&lowercase, USER).is_ok());
+    }
+
+    #[test]
+    fn owner_prefix_is_ignored_and_deny_aces_are_harmless() {
+        let sddl = saved("O:BAG:SYD:PAI(D;;FR;;;WD)(A;;FA;;;SY)");
+        assert!(dacl_grants_only(&sddl, USER).is_ok());
+    }
+
+    #[test]
+    fn everyone_users_and_authenticated_users_are_refused() {
+        for alias in ["WD", "BU", "AU", "IU", "AN", "S-1-1-0", "S-1-5-11"] {
+            let sddl = saved(&format!("D:PAI(A;;FA;;;SY)(A;;FR;;;{alias})"));
+            let err = dacl_grants_only(&sddl, USER).unwrap_err();
+            assert!(err.contains(alias), "{alias}: {err}");
+        }
+    }
+
+    #[test]
+    fn another_user_is_refused_even_with_the_same_prefix() {
+        let sddl = saved("D:P(A;;FA;;;S-1-5-21-1-2-3-1002)");
+        assert!(dacl_grants_only(&sddl, USER).is_err());
+        let sddl = saved("D:P(A;;FA;;;S-1-5-21-1-2-3-10011)");
+        assert!(dacl_grants_only(&sddl, USER).is_err());
+    }
+
+    #[test]
+    fn missing_dacl_unknown_ace_kinds_and_garbage_fail_closed() {
+        assert!(dacl_grants_only("v1-api.key\r\nO:BAG:SY\r\n", USER).is_err());
+        assert!(dacl_grants_only("v1-api.key\r\n", USER).is_err());
+        assert!(dacl_grants_only("", USER).is_err());
+        assert!(dacl_grants_only(&saved("D:P(Q;;FA;;;SY)"), USER).is_err());
+        assert!(dacl_grants_only(&saved("D:P(A;;FA;;;SY"), USER).is_err());
+        // An object-allow ACE for Everyone is an allow, not a deny.
+        assert!(dacl_grants_only(&saved("D:P(OA;;FA;;;WD)"), USER).is_err());
+    }
+
+    #[test]
+    fn decodes_utf16le_with_and_without_bom() {
+        let text = "v1-api.key\r\nD:P(A;;FA;;;SY)\r\n";
+        let mut plain: Vec<u8> = Vec::new();
+        for unit in text.encode_utf16() {
+            plain.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_icacls_save(&plain), text);
+        let mut with_bom = vec![0xFF, 0xFE];
+        with_bom.extend_from_slice(&plain);
+        assert_eq!(decode_icacls_save(&with_bom), text);
+        assert_eq!(decode_icacls_save(text.as_bytes()), text);
     }
 }
