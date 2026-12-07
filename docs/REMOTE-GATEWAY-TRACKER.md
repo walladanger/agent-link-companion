@@ -80,6 +80,131 @@ timeout, bounded model lists, secret redaction in errors and audit, VRAM
 oversubscription (`409`), unavailable providers, cancellation, rate limiting,
 and MCP `initialize` / `tools/list` / `tools/call` over JSON and SSE.
 
+## Stage 2 — real startup wiring, Portal contract, live adapters
+
+### Startup wiring (head `f413572`)
+
+`serve_v1` is no longer test-only. `agentlink-hub` starts it in `run()`:
+
+- `crates/agentlink-hub/src/remote.rs` builds the `RemoteState` (providers,
+  telemetry, OpenCode, OpenBot, audit, limits), binds `127.0.0.1:<hub.remote_port>`
+  (default 18766, override `AGENTLINK_V1_LISTEN`) and serves until the hub's
+  shutdown watch fires.
+- A listener that is not loopback is refused before binding.
+- If the API cannot start (key or bind failure) the hub logs and continues:
+  health, the admin pipe and the tray keep running.
+- `GET /v1/health` is the only unauthenticated route (ok, service, version), so a
+  tunnel probe can tell "listener up" from "runner down".
+- `agentlink-hub --help` documents the listener and the key path.
+
+Configuration is environment-driven; the hub config file stays secret-free:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AGENTLINK_V1_LISTEN` | `127.0.0.1:<remote_port>` | Listener; must be loopback |
+| `AGENTLINK_V1_KEY_FILE` | `<state dir>/v1-api.key` | Owner key (created owner-only, 64 hex chars) |
+| `AGENTLINK_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama |
+| `AGENTLINK_LMSTUDIO_URL` | `http://127.0.0.1:1234` | LM Studio |
+| `AGENTLINK_UNSLOTH_URL` | `http://127.0.0.1:8888` | Unsloth Studio |
+| `AGENTLINK_LLAMACPP_URL` | `http://127.0.0.1:8787` | llama-server (verified host port) |
+| `AGENTLINK_LLAMACPP_KEY_FILE` | — | File holding the llama-server bearer key |
+| `AGENTLINK_OPENCODE_URL` | `http://127.0.0.1:4096` | OpenCode |
+| `OPENCODE_SERVER_PASSWORD` | — | OpenCode HTTP Basic password (user `opencode`) |
+| `AGENTLINK_OPENBOT_BRIDGE_URL` | bridge record, else `http://127.0.0.1:8788` | Support bridge |
+| `AGENTLINK_OPENBOT_BRIDGE_TOKEN_FILE` | — | Bridge bearer token |
+| `AGENTLINK_OPENBOT_OPT_IN` | `0` | Local-scripts opt-in (`1`/`true`) |
+| `AGENTLINK_OPENBOT_AGENT` | — | Default OpenBot agent for Portal task payloads |
+
+The OpenBot bridge is discovered from `%APPDATA%\OpenBotSupportBridge\http-bridge.json`
+(`origin`, loopback-only) with `http-bridge.key` as the bearer token, so the hub
+does not guess a port and no secret is copied into configuration.
+
+Auth is a `ChainAuthenticator`: the owner key (all five scopes) today, plus any
+device store added later. A paired-device token store is **not** wired because
+the hub still has no pairing HTTP routes (`WIRING(agentlink-pairing)` is open);
+the owner key is the supported credential for this stage.
+
+### Workspace clean-checkout fix
+
+Base `Cargo.toml` listed `apps/tray/src-tauri`, which is not tracked, so a fresh
+clone could not even resolve the workspace. `members` is now `["crates/*"]`; the
+untracked placeholder is removed. When the tray crate lands it can return with
+its manifest.
+
+### OpenCode: authenticated v2 API
+
+The unversioned paths returned the SPA HTML, so the previous "200" was not an API
+response. Verified against the live server:
+
+- API base is `/api` (from `/openapi.json`), not `/api/v2`.
+- Auth is HTTP Basic with user `opencode` and `OPENCODE_SERVER_PASSWORD`;
+  unauthenticated API calls are `401`, unknown paths return HTML.
+- `GET /api/session` → `{"data":[...]}` (50 sessions on this host).
+- `POST /api/session` creates a session (`location.directory` pins the
+  workspace), `POST /api/session/{id}/prompt` takes `{text}`,
+  `POST /api/session/{id}/interrupt` cancels.
+
+### llama.cpp
+
+The host runs `llama-server` on `127.0.0.1:8787` with `--api-key-file`; `/health`
+is open and `/v1/models` needs the bearer key. The adapter now defaults to 8787
+and sends the key when `AGENTLINK_LLAMACPP_KEY_FILE` is set.
+
+### Portal contract alignment
+
+Matched to `agent-portal` `lib/local-ai/{client,parsers}.ts`:
+
+| Area | Change |
+| --- | --- |
+| Bodies | Accept `modelId`, `confirmed`, `providerId`, `gpuPlacement.gpuIndices[]`, `action`, `workingDirectory`, `prompt`; older `model`/`confirm`/`workspace` still work |
+| Provider paths | `lm_studio` and `llama_cpp` accepted next to `lmstudio`/`llamacpp` |
+| Providers | `availability`, `label`, Portal capability names (`pauseDownload`, `cancelOperation`, …), models with `status`, `sizeBytes`, `contextLength` |
+| Telemetry | Root-level document with `gpus[].vramUsedMb/vramTotalMb/temperatureC/utilizationPercent` and `aggregateVram{Used,Total}Mb` |
+| Sessions | `{sessions:[…]}` normalized from `/api/session` `{data:[…]}` |
+| OpenBot | Flattened `{connected, mode, activeTasks, detail, approvalBypassAllowed:false}` |
+| Writes | Every 202/200 response carries `receiptId`, `action`, `status`, `timestamp`, `operationId` |
+| Assign | `POST /v1/local-ai/agents/:id/model` now requires `confirmed:true` (Portal already sends it) |
+| Cancel | `action` accepted; `pause` returns `501` because no adapter can pause a download |
+| Unsloth | `artifacts[]` built only from HF-style model ids (`owner/repo/file.gguf`); otherwise empty, never invented |
+
+### Verification (this host, head `f413572`)
+
+- `cargo fmt --all -- --check` clean.
+- `cargo clippy --workspace --all-targets` 0 warnings.
+- `cargo test --workspace`: 323 passed, 0 failed, 1 ignored (live probe).
+- Clean checkout: `git archive f413572` into an empty directory, then
+  `cargo metadata --offline` (12 members) and
+  `cargo check --workspace --all-targets --offline` pass, and
+  `cargo test -p agentlink-gateway -p agentlink-hub --offline` gives 92 passed.
+- The real `agentlink-hub.exe` was started with a temporary profile
+  (`APPDATA`/`LOCALAPPDATA` redirected, `AGENTLINK_V1_LISTEN=127.0.0.1:18866`):
+  `/v1/local-ai/{status,providers,telemetry,models/unsloth}` and
+  `/v1/agents/opencode/sessions` returned 200 with the owner key, the same
+  routes without a token returned 401, `/v1/health` returned 200
+  unauthenticated, and the hub log recorded `v1 API started` and
+  `authenticated v1 API listening on loopback`. Audit lines carry
+  `deviceId`/`tokenId`/method/path/status only.
+  Side effect to note: that run appended hub-log and audit lines under
+  `D:\DEBUGGING LOGS\Agent Link` (logs only; the state database was temporary).
+- The captured responses were parsed with the Portal's own
+  `lib/local-ai/parsers.ts` (copied read-only, run under Node type stripping):
+  status `protocolVersion=1, remoteState=on, scopes=5, activeAgentSessionCount=50`;
+  providers `ollama=online/2, lm_studio=online/4, unsloth=offline/0,
+  llama_cpp=online/1`; a model row with `quantization`, `sizeBytes`,
+  `estimatedVramMb`, `status`; telemetry `healthy`, 3 GPUs,
+  `aggregateVramTotalMb=61434`; 50 sessions; 0 Unsloth artifacts.
+
+### Remaining external deployment steps
+
+1. A tunnel in front of `127.0.0.1:18766` (Tailscale Funnel or Cloudflare) with
+   TLS; nothing here opens a non-loopback port.
+2. Set `OPENCODE_SERVER_PASSWORD` and `AGENTLINK_LLAMACPP_KEY_FILE` in the hub's
+   service environment so the adapters authenticate.
+3. Point the Portal at the tunnel URL and hand it the owner key, or wire the
+   pairing store into the hub so paired device tokens replace the owner key.
+4. Live write verification (load/unload/pull, task submission) against the real
+   runtimes — deliberately not run here to avoid disturbing running inference.
+
 ## Not verified / open
 
 - Remote access over cellular or external Wi-Fi. That needs a tunnel in front of
@@ -90,10 +215,6 @@ and MCP `initialize` / `tools/list` / `tools/call` over JSON and SSE.
   disturbing running inference on this host.
 - Unsloth endpoint and native Python probe: Unsloth is not running here, so the
   adapter reports unavailable with `unsupported` for load/unload/pull.
-- `apps/tray/src-tauri` is referenced by the workspace `Cargo.toml` at the base
-  commit but is not tracked. A minimal placeholder crate was created locally so
-  `cargo test --workspace` can build; it is left uncommitted for the packaging
-  work package to own.
 - Formatting the workspace also normalized a few pre-existing lines in
   `agentlink-deps`, `agentlink-reach` and `agentlink-security` tests so that the
   required `cargo fmt --all -- --check` passes on this rustfmt version.
