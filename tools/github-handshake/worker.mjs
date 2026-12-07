@@ -11,7 +11,7 @@
 // worker uses a distinct `agent-handshake` label and never dispatches to a
 // shell or coding agent.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, resolve } from "node:path";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
@@ -29,14 +29,25 @@ export function planAction(store, key, alreadyPosted, verdict) {
   return { action: "post", receipt: verdict.receipt };
 }
 
+/**
+ * Parse JSON config first, then expand `%USERPROFILE%` on path fields so
+ * Windows backslash paths never corrupt JSON syntax.
+ */
+export function loadConfig(configPath, home = homedir()) {
+  const cfg = JSON.parse(readFileSync(configPath, "utf8"));
+  if (typeof cfg.store === "string") cfg.store = cfg.store.replace(/%USERPROFILE%/g, () => home);
+  if (typeof cfg.auditLog === "string") cfg.auditLog = cfg.auditLog.replace(/%USERPROFILE%/g, () => home);
+  return cfg;
+}
+
 function main() {
   const CONFIG_PATH = process.env.HANDSHAKE_CONFIG || join(process.cwd(), "config.json");
-  const raw = readFileSync(CONFIG_PATH, "utf8").replace(/%USERPROFILE%/g, homedir());
-  const cfg = JSON.parse(raw);
+  const cfg = loadConfig(CONFIG_PATH);
   const policy = { repo: cfg.repo, authorIds: cfg.authorIds };
   const STORE = cfg.store;
   const AUDIT = cfg.auditLog;
   mkdirSync(dirname(STORE), { recursive: true });
+  mkdirSync(dirname(AUDIT), { recursive: true });
   if (!existsSync(STORE)) writeFileSync(STORE, JSON.stringify({ receipts: {} }, null, 2));
 
   function load() { return JSON.parse(readFileSync(STORE, "utf8")); }
@@ -130,5 +141,5 @@ function main() {
   tick();
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 if (isMain) main();

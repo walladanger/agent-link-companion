@@ -1,14 +1,21 @@
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { redact } from "./redact.mjs";
 
-const OPENCODE_BIN = process.env.OPENCODE_BIN || "opencode.cmd";
+const OPENCODE_BIN = process.env.OPENCODE_BIN || "opencode";
 const OPENCODE_CWD = process.env.OPENCODE_CWD || process.cwd();
 // Default model for `opencode_run`. Local models must be loaded at >= 12k context
 // (LM Studio defaults to 8192, which fails OpenCode's ~10k-token build prompt).
 const OPENCODE_DEFAULT_MODEL = process.env.OPENCODE_DEFAULT_MODEL || "lmstudio/qwen3.8-27b";
+
+const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$/;
+const SAFE_AGENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ALLOWED_FORMATS = new Set(["default", "json"]);
+const JS_EXTS = new Set([".js", ".mjs", ".cjs"]);
+const SHIM_EXTS = new Set([".cmd", ".bat"]);
 
 const TASK_STORE = process.env.GTQ_TASK_STORE || join(homedir(), ".agentlink", "tasks.json");
 function readTaskStore() {
@@ -42,9 +49,106 @@ const tools = definitions.map(([name, description, properties, required, write])
 
 const output = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 
-function runOpencode(args, timeoutMs = 120000) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(OPENCODE_BIN, args, { cwd: OPENCODE_CWD, shell: true, stdio: ["ignore", "pipe", "pipe"] });
+function findOnPath(name, env = process.env) {
+  if (isAbsolute(name) || name.includes("/") || name.includes("\\")) {
+    return existsSync(name) ? resolve(name) : null;
+  }
+  const pathEnv = env.PATH || env.Path || "";
+  const dirs = pathEnv.split(delimiter).filter(Boolean);
+  const hasExt = Boolean(extname(name));
+  const exts = process.platform === "win32"
+    ? (hasExt ? [""] : [".exe", ".com", ".cmd", ".bat", ".mjs", ".js", ".cjs"])
+    : [""];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = join(dir, `${name}${ext}`);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function resolveWindowsShim(shimPath) {
+  const shimDir = dirname(shimPath);
+  const content = readFileSync(shimPath, "utf8");
+  // Match npm-style shims pointing to "%~dp0\..." or "%dp0%\..." (.js/.mjs/.cjs/.exe)
+  const re = /"%(?:~dp0|dp0%)[\\/]?([^"\r\n]+?\.(?:mjs|cjs|js|exe))"/gi;
+  let nativeExe = null;
+  let match;
+  while ((match = re.exec(content)) !== null) {
+    const candidate = resolve(shimDir, match[1].replace(/[\\/]+/g, join("a", "b").slice(1, -1)));
+    if (!existsSync(candidate)) continue;
+    const ext = extname(candidate).toLowerCase();
+    if (JS_EXTS.has(ext)) return { command: process.execPath, prefixArgs: [candidate] };
+    if (!/(?:^|[\\/])node\.exe$/i.test(candidate)) nativeExe ??= candidate;
+  }
+  if (nativeExe) return { command: nativeExe, prefixArgs: [] };
+  // Also check for a sibling native .exe with the same stem.
+  const siblingExe = shimPath.slice(0, -extname(shimPath).length) + ".exe";
+  if (existsSync(siblingExe)) return { command: siblingExe, prefixArgs: [] };
+  throw new Error(
+    `Cannot resolve ${shimPath} to a native executable or JS entrypoint without invoking a shell; set OPENCODE_BIN to the actual binary or .js/.mjs entrypoint`,
+  );
+}
+
+/**
+ * Resolve an OpenCode executable/entrypoint so we always spawn with `shell: false`.
+ */
+export function resolveOpencodeCommand(bin = OPENCODE_BIN, env = process.env) {
+  const resolved = findOnPath(bin, env) || bin;
+  const ext = extname(resolved).toLowerCase();
+  if (JS_EXTS.has(ext)) {
+    return { command: process.execPath, prefixArgs: [resolved] };
+  }
+  if (SHIM_EXTS.has(ext)) {
+    if (!existsSync(resolved)) {
+      throw new Error(`OpenCode shim not found: ${bin}; set OPENCODE_BIN to the actual executable or JS entrypoint`);
+    }
+    return resolveWindowsShim(resolved);
+  }
+  return { command: resolved, prefixArgs: [] };
+}
+
+/**
+ * Validate caller arguments for `opencode_run` and build a literal argv list.
+ */
+export function buildOpencodeRunArgs(args, defaultModel = OPENCODE_DEFAULT_MODEL) {
+  if (typeof args?.message !== "string" || !args.message.trim() || args.message.includes("\0")) {
+    throw new Error("message required");
+  }
+  const model = args.model !== undefined ? args.model : defaultModel;
+  if (model !== undefined && model !== "") {
+    if (typeof model !== "string" || !SAFE_MODEL_RE.test(model)) {
+      throw new Error("invalid model");
+    }
+  }
+  if (args.agent !== undefined) {
+    if (typeof args.agent !== "string" || !SAFE_AGENT_RE.test(args.agent)) {
+      throw new Error("invalid agent");
+    }
+  }
+  if (args.format !== undefined) {
+    if (typeof args.format !== "string" || !ALLOWED_FORMATS.has(args.format)) {
+      throw new Error("invalid format");
+    }
+  }
+  const cliArgs = ["run", "--auto"];
+  if (model) cliArgs.push("--model", model);
+  if (args.agent) cliArgs.push("--agent", args.agent);
+  if (args.format) cliArgs.push("--format", args.format);
+  cliArgs.push(args.message);
+  return cliArgs;
+}
+
+export function runOpencode(args, timeoutMs = 120000, bin = OPENCODE_BIN, cwd = OPENCODE_CWD) {
+  const { command, prefixArgs } = resolveOpencodeCommand(bin);
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(command, [...prefixArgs, ...args], {
+      cwd,
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => { child.kill(); reject(new Error("opencode timed out")); }, timeoutMs);
@@ -52,7 +156,7 @@ function runOpencode(args, timeoutMs = 120000) {
     child.stderr.on("data", (d) => { stderr += d; });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code, stdout: redact(stdout), stderr: redact(stderr) });
+      resolvePromise({ code, stdout: redact(stdout), stderr: redact(stderr) });
     });
     child.on("error", (e) => { clearTimeout(timer); reject(e); });
   });
@@ -86,13 +190,7 @@ async function handle(message) {
           const r = await runOpencode(["session", "list"]);
           result = r.stdout || r.stderr;
         } else if (tool.name === "opencode_run") {
-          if (typeof args.message !== "string" || !args.message.trim()) throw new Error("message required");
-          const cliArgs = ["run", "--auto"];
-          if (args.model) cliArgs.push("--model", args.model);
-          else if (OPENCODE_DEFAULT_MODEL) cliArgs.push("--model", OPENCODE_DEFAULT_MODEL);
-          if (args.agent) cliArgs.push("--agent", args.agent);
-          if (args.format) cliArgs.push("--format", args.format);
-          cliArgs.push(args.message);
+          const cliArgs = buildOpencodeRunArgs(args);
           const r = await runOpencode(cliArgs, 180000);
           result = (r.stdout + (r.stderr ? "\n--- stderr ---\n" + r.stderr : "")).trim();
         } else if (tool.name === "task_status" || tool.name === "task_result") {
@@ -127,20 +225,25 @@ async function handle(message) {
   }
 }
 
-let pending = "";
-let chain = Promise.resolve();
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  pending += chunk;
-  for (;;) {
-    const end = pending.indexOf("\n");
-    if (end < 0) break;
-    const line = pending.slice(0, end);
-    pending = pending.slice(end + 1);
-    if (Buffer.byteLength(line) > 1024 * 1024) { process.exitCode = 1; process.stdin.destroy(); return; }
-    chain = chain.then(async () => {
-      try { await handle(JSON.parse(line)); }
-      catch { output({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); }
-    });
-  }
-});
+function startStdioLoop() {
+  let pending = "";
+  let chain = Promise.resolve();
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    pending += chunk;
+    for (;;) {
+      const end = pending.indexOf("\n");
+      if (end < 0) break;
+      const line = pending.slice(0, end);
+      pending = pending.slice(end + 1);
+      if (Buffer.byteLength(line) > 1024 * 1024) { process.exitCode = 1; process.stdin.destroy(); return; }
+      chain = chain.then(async () => {
+        try { await handle(JSON.parse(line)); }
+        catch { output({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); }
+      });
+    }
+  });
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (isMain) startStdioLoop();
