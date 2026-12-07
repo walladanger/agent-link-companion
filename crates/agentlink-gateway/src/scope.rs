@@ -407,9 +407,16 @@ fn read_dacl_sddl(path: &std::path::Path) -> Result<String, GatewayError> {
     let saved = std::fs::read(&out_file);
     let _ = std::fs::remove_file(&out_file);
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
         return Err(GatewayError::Internal(format!(
-            "owner key ACL: icacls /save exited with {}; refusing to trust the key file",
-            output.status
+            "owner key ACL: icacls /save exited with {}{}; refusing to trust the key file",
+            output.status,
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({detail})")
+            }
         )));
     }
     let bytes = saved.map_err(|error| {
@@ -422,17 +429,20 @@ fn read_dacl_sddl(path: &std::path::Path) -> Result<String, GatewayError> {
 /// or plain UTF-8 as well.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn decode_icacls_save(bytes: &[u8]) -> String {
-    let bytes = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
-    if bytes.len() >= 2 && bytes[1] == 0 {
-        let units: Vec<u16> = bytes
+    let (has_bom, body) = match bytes.strip_prefix(&[0xFF, 0xFE]) {
+        Some(rest) => (true, rest),
+        None => (false, bytes),
+    };
+    if body.len() >= 2 && (has_bom || body[1] == 0) {
+        let units: Vec<u16> = body
             .iter()
             .step_by(2)
-            .zip(bytes.iter().skip(1).step_by(2))
+            .zip(body.iter().skip(1).step_by(2))
             .map(|(low, high)| u16::from_le_bytes([*low, *high]))
             .collect();
         String::from_utf16_lossy(&units)
     } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        String::from_utf8_lossy(body).into_owned()
     }
 }
 
@@ -440,8 +450,9 @@ fn decode_icacls_save(bytes: &[u8]) -> String {
 /// user, SYSTEM or the Administrators group. Returns the offending ACE (or a
 /// reason) so the refusal is diagnosable; unknown ACE kinds, unknown
 /// aliases such as Everyone (`WD`), Users (`BU`) or Authenticated Users
-/// (`AU`), and a missing (NULL) DACL are all refused. Deny ACEs only narrow
-/// access and are ignored.
+/// (`AU`), a missing or NULL (`D:NO_ACCESS_CONTROL`) DACL, and empty or
+/// malformed DACLs are all refused. Deny ACEs only narrow access and are
+/// ignored.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn dacl_grants_only(saved: &str, user_sid: &str) -> Result<(), String> {
     // `icacls /save` prints the file name on the first line, then the SDDL.
@@ -455,16 +466,23 @@ fn dacl_grants_only(saved: &str, user_sid: &str) -> Result<(), String> {
         .find("D:")
         .map(|start| &sddl[start + 2..])
         .ok_or_else(|| "no DACL present (everyone has access)".to_string())?;
-    // Stop at a SACL section if one follows the DACL.
-    let dacl = dacl.split("S:").next().unwrap_or(dacl);
-    let mut rest = dacl.find('(').map(|start| &dacl[start..]).unwrap_or("");
-    while let Some(open) = rest.find('(') {
-        let close = rest[open..]
+    // The DACL starts with zero or more flag characters (`P`, `A`, `R`, `I`)
+    // followed immediately by one or more `(...)` ACEs. Refuse a NULL DACL
+    // (`D:NO_ACCESS_CONTROL`), an empty DACL with no ACEs, or unknown flags.
+    let first_ace = dacl
+        .find('(')
+        .ok_or_else(|| "DACL has no ACEs (or is a NULL DACL)".to_string())?;
+    let flags = &dacl[..first_ace];
+    if !flags.chars().all(|ch| matches!(ch, 'P' | 'A' | 'R' | 'I')) {
+        return Err(format!("unexpected DACL flags ({flags})"));
+    }
+    let mut rest = &dacl[first_ace..];
+    while let Some(after_open) = rest.strip_prefix('(') {
+        let close = after_open
             .find(')')
-            .map(|end| open + end)
             .ok_or_else(|| "malformed ACE".to_string())?;
-        let ace = &rest[open + 1..close];
-        rest = &rest[close + 1..];
+        let ace = &after_open[..close];
+        rest = &after_open[close + 1..];
         let fields: Vec<&str> = ace.split(';').collect();
         let kind = fields.first().copied().unwrap_or_default();
         match kind {
@@ -478,6 +496,12 @@ fn dacl_grants_only(saved: &str, user_sid: &str) -> Result<(), String> {
         let trustee = fields.get(5).copied().unwrap_or_default();
         let trusted = match trustee {
             "SY" | "BA" => true,
+            // SDDL abbreviates the built-in local Administrator (RID 500) and
+            // local/network service SIDs; accept each alias only when it names
+            // the current user.
+            "LA" => user_sid.ends_with("-500"),
+            "LS" => user_sid.eq_ignore_ascii_case("S-1-5-19"),
+            "NS" => user_sid.eq_ignore_ascii_case("S-1-5-20"),
             other => {
                 other.eq_ignore_ascii_case("S-1-5-18")
                     || other.eq_ignore_ascii_case("S-1-5-32-544")
@@ -487,6 +511,10 @@ fn dacl_grants_only(saved: &str, user_sid: &str) -> Result<(), String> {
         if !trusted {
             return Err(format!("allow ACE for {trustee}"));
         }
+    }
+    // Only end-of-string or a SACL (`S:...`) may follow the DACL ACE list.
+    if !rest.is_empty() && !rest.starts_with("S:") {
+        return Err(format!("unexpected trailing DACL text ({rest})"));
     }
     Ok(())
 }
@@ -701,6 +729,13 @@ mod dacl_parser_tests {
         assert!(dacl_grants_only(&sddl, USER).is_ok());
         let lowercase = saved("D:P(A;;FA;;;s-1-5-21-1-2-3-1001)(A;;FA;;;S-1-5-18)");
         assert!(dacl_grants_only(&lowercase, USER).is_ok());
+        // Built-in local Administrator (RID 500) is abbreviated as `LA` in SDDL.
+        let builtin_admin = saved("D:PAI(A;;FA;;;SY)(A;;FA;;;LA)");
+        assert!(dacl_grants_only(&builtin_admin, "S-1-5-21-1-2-3-500").is_ok());
+        assert!(dacl_grants_only(&builtin_admin, USER).is_err());
+        // Trailing SACL is allowed without leaking into the DACL.
+        let with_sacl = saved("D:PAI(A;;FA;;;SY)(A;;FA;;;S-1-5-21-1-2-3-1001)S:AI(ML;;NW;;;ME)");
+        assert!(dacl_grants_only(&with_sacl, USER).is_ok());
     }
 
     #[test]
@@ -731,8 +766,12 @@ mod dacl_parser_tests {
         assert!(dacl_grants_only("v1-api.key\r\nO:BAG:SY\r\n", USER).is_err());
         assert!(dacl_grants_only("v1-api.key\r\n", USER).is_err());
         assert!(dacl_grants_only("", USER).is_err());
+        // NULL DACL grants Everyone full access; empty DACL has no valid ACEs.
+        assert!(dacl_grants_only(&saved("D:NO_ACCESS_CONTROL"), USER).is_err());
+        assert!(dacl_grants_only(&saved("D:P"), USER).is_err());
         assert!(dacl_grants_only(&saved("D:P(Q;;FA;;;SY)"), USER).is_err());
         assert!(dacl_grants_only(&saved("D:P(A;;FA;;;SY"), USER).is_err());
+        assert!(dacl_grants_only(&saved("D:P(A;;FA;;;SY)garbage"), USER).is_err());
         // An object-allow ACE for Everyone is an allow, not a deny.
         assert!(dacl_grants_only(&saved("D:P(OA;;FA;;;WD)"), USER).is_err());
     }
