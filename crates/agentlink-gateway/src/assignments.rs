@@ -94,7 +94,9 @@ impl FileAssignmentStore {
         let mut entries = BTreeMap::new();
         match std::fs::read_to_string(&path) {
             Ok(raw) => {
-                let stored: Vec<AgentAssignment> = serde_json::from_str(&raw).map_err(|error| {
+                // Tolerate a UTF-8 BOM from an editor or PowerShell writer.
+                let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                let stored: Vec<AgentAssignment> = serde_json::from_str(raw).map_err(|error| {
                     GatewayError::Internal(format!("assignments file is invalid: {error}"))
                 })?;
                 for assignment in stored {
@@ -201,6 +203,22 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].agent_id, "agent-1");
         assert_eq!(rows[0].model, "qwen.gguf");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_store_accepts_a_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!("agentlink-assign-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("assignments.json");
+        std::fs::write(
+            &path,
+            "\u{feff}[{\"agentId\":\"a\",\"provider\":\"ollama\",\"modelId\":\"m\",\"updatedAt\":\"now\"}]",
+        )
+        .unwrap();
+        let store = FileAssignmentStore::open(&path).unwrap();
+        assert_eq!(store.list().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

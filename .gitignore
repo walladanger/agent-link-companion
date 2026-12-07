@@ -4,3 +4,4 @@
 *.sock
 .admin.endpoint
 tools/tunnel-client/*.exe
+dist/

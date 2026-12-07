@@ -205,6 +205,44 @@ Matched to `agent-portal` `lib/local-ai/{client,parsers}.ts`:
 4. Live write verification (load/unload/pull, task submission) against the real
    runtimes — deliberately not run here to avoid disturbing running inference.
 
+## Stage 3 — independent review remediation
+
+Fixes for the blockers raised in the independent review; each has a regression
+test using synthetic fixtures.
+
+| Review finding | Fix | Regression test |
+| --- | --- | --- |
+| Owner key had 64-bit entropy on Windows and unchecked ACLs | `random_token` uses `getrandom` (BCryptGenRandom / getrandom(2)); key files are restricted and verified before use, and startup fails closed otherwise | `owner_key_permission_tests` — Everyone-readable file, inherited-ACE file, 0644 file refused; created key verified |
+| Assignment claimed `completed` without persisting routing | `assignments.rs` stores the routing after a successful load; status returns it; a write failure is reported, not swallowed | `assignment_is_persisted_and_reported_in_status` |
+| OpenCode accepted a task model but never sent it | session create carries `model: {id, providerID}`; half a pair is a 400 | `opencode_sends_a_pinned_model_on_session_create`, `opencode_refuses_half_a_model_selection` |
+| Idempotency key was global and omitted the provider | reservation key = token + exact route (provider/agent/task) + caller key; fingerprint over that route and body | `idempotency_keys_do_not_cross_providers_or_clients` |
+| Failed requests left the key pending | every adapter error path releases the reservation | `failed_operations_release_their_idempotency_key` |
+| Audit logged the raw caller key | only `idempotent: true/false` is recorded | `audit_never_records_the_caller_idempotency_key` |
+| Capabilities overstated tool calling, split GPU, context, GGUF | capabilities now come from the adapters; no capability is inferred from `load` | `provider_rows_satisfy_the_portal_parser`, capability assertions |
+| Release built only the security crate; staging silently staged docs | release tests and builds `agentlink-hub`; staging requires `agentlink-hub.exe` and writes `payload.json` | staging run stages the hub and creates the manifest; a stage without the binary fails with a clear error |
+
+### Verification (this stage)
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets` 0 warnings.
+- `cargo test --workspace`: 53 gateway unit tests, 31 gateway integration tests,
+  hub process and wiring tests pass.
+- Real `agentlink-hub.exe` with a temporary profile: owner key created and
+  verified by ACL, `GET /v1/local-ai/status` 200 with a pre-seeded
+  `assignments.json` (routing returned), `/v1/health` 200, no token 401.
+- `packaging/stage-payload.ps1` staged `agentlink-hub.exe` plus `payload.json`;
+  the same script in a tree without `target/release/agentlink-hub.exe` fails
+  with `release payload is missing: agentlink-hub.exe`.
+
+### Deployment is intentionally disabled
+
+Nothing here is deployable until all of the following exist, so the branch must
+not be pushed to a release branch:
+
+1. Paired-device token auth and a server-side revocation route (WP-05 wiring in
+   the hub). Only the local owner key exists today.
+2. A tunnel with verified external TLS, and a device/cellular round-trip.
+3. Production code signing for the installer.
+
 ## Not verified / open
 
 - Remote access over cellular or external Wi-Fi. That needs a tunnel in front of
