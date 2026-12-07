@@ -68,6 +68,70 @@ impl HttpRequest {
         self.headers.push((name.to_string(), value.to_string()));
         self
     }
+
+    /// Apply an upstream credential. Values are only written into the request
+    /// head and never into a log line or an error message.
+    pub fn with_auth(self, auth: &HttpAuth) -> Self {
+        match auth {
+            HttpAuth::None => self,
+            HttpAuth::Bearer(token) => self.with_bearer(token),
+            HttpAuth::Basic { user, password } => {
+                let raw = format!("{user}:{password}");
+                let encoded = base64_encode(raw.as_bytes());
+                self.with_header("Authorization", &format!("Basic {encoded}"))
+            }
+        }
+    }
+}
+
+/// Credential for one upstream service. Loopback only, held in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpAuth {
+    None,
+    Bearer(String),
+    Basic { user: String, password: String },
+}
+
+impl HttpAuth {
+    pub fn basic(user: impl Into<String>, password: impl Into<String>) -> Self {
+        HttpAuth::Basic {
+            user: user.into(),
+            password: password.into(),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        match self {
+            HttpAuth::None => false,
+            HttpAuth::Bearer(token) => !token.is_empty(),
+            HttpAuth::Basic { user, password } => !user.is_empty() && !password.is_empty(),
+        }
+    }
+}
+
+/// Minimal standard base64 for a Basic header (no padding-sensitive data here).
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +366,24 @@ mod tests {
         let response = parse_http_response(raw, 1024).unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.text_lossy(), "{\"a\":1}");
+    }
+
+    #[test]
+    fn basic_auth_encoding_is_standard() {
+        let request = HttpRequest::get("http://127.0.0.1:4096/api/session")
+            .with_auth(&HttpAuth::basic("opencode", "secret"));
+        assert_eq!(
+            request.headers.as_slice(),
+            [(
+                "Authorization".to_string(),
+                "Basic b3BlbmNvZGU6c2VjcmV0".to_string()
+            )]
+        );
+        let bearer = HttpRequest::get("http://127.0.0.1:8787/v1/models").with_bearer("local-key");
+        assert!(bearer
+            .headers
+            .iter()
+            .any(|(name, value)| { name == "Authorization" && value == "Bearer local-key" }));
     }
 
     #[test]

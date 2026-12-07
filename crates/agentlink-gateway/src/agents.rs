@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::GatewayError;
-use crate::http_client::{HttpRequest, HttpTransport};
+use crate::http_client::{HttpAuth, HttpRequest, HttpTransport};
 
 fn build_url(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
@@ -75,11 +75,13 @@ pub fn resolve_workspace(roots: &[PathBuf], requested: &str) -> Result<PathBuf, 
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OpenCodeTaskRequest {
+    /// The Portal sends `workingDirectory`; the gateway's own clients use `workspace`.
+    #[serde(alias = "workingDirectory")]
     pub workspace: String,
     pub prompt: String,
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "modelId")]
     pub model: Option<String>,
 }
 
@@ -109,6 +111,7 @@ pub struct HttpOpenCode {
     base: String,
     roots: Vec<PathBuf>,
     max_prompt_bytes: usize,
+    auth: HttpAuth,
 }
 
 impl HttpOpenCode {
@@ -123,7 +126,14 @@ impl HttpOpenCode {
             base: base.into(),
             roots,
             max_prompt_bytes,
+            auth: HttpAuth::None,
         }
+    }
+
+    /// Attach the OpenCode server credential (HTTP Basic, user `opencode`).
+    pub fn with_auth(mut self, auth: HttpAuth) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub fn prepare(&self, request: OpenCodeTaskRequest) -> Result<OpenCodeTask, GatewayError> {
@@ -162,7 +172,7 @@ impl OpenCodeApi for HttpOpenCode {
     async fn sessions(&self) -> Result<Value, GatewayError> {
         let response = self
             .http
-            .send(HttpRequest::get(build_url(&self.base, "/session")))
+            .send(HttpRequest::get(build_url(&self.base, "/api/session")).with_auth(&self.auth))
             .await?;
         if !response.is_success() {
             return Err(GatewayError::Unavailable(format!(
@@ -170,25 +180,22 @@ impl OpenCodeApi for HttpOpenCode {
                 response.status
             )));
         }
-        let value = response.json()?;
-        Ok(json!({ "sessions": value }))
+        // Return the upstream document unchanged; the v1 layer normalizes it
+        // into the Portal's `{sessions: [...]}` shape.
+        response.json()
     }
 
     async fn submit(&self, task: OpenCodeTask) -> Result<Value, GatewayError> {
-        let mut create_body =
-            json!({ "title": task.title.clone().unwrap_or_else(|| "Agent Link task".into()) });
-        if let Some(object) = create_body.as_object_mut() {
-            object.insert(
-                "directory".into(),
-                json!(task.workspace.to_string_lossy().to_string()),
-            );
-        }
+        let create_body = json!({
+            "title": task.title.clone().unwrap_or_else(|| "Agent Link task".into()),
+            "location": { "directory": task.workspace.to_string_lossy().to_string() },
+        });
         let created = self
             .http
-            .send(HttpRequest::post_json(
-                build_url(&self.base, "/session"),
-                create_body,
-            ))
+            .send(
+                HttpRequest::post_json(build_url(&self.base, "/api/session"), create_body)
+                    .with_auth(&self.auth),
+            )
             .await?;
         if !created.is_success() {
             return Err(GatewayError::Unavailable(format!(
@@ -199,25 +206,26 @@ impl OpenCodeApi for HttpOpenCode {
         let created_value = created.json()?;
         let session_id = created_value
             .get("id")
+            .or_else(|| created_value.get("data").and_then(|data| data.get("id")))
             .and_then(|value| value.as_str())
             .ok_or_else(|| GatewayError::Unavailable("openCode returned no session id".into()))?
             .to_string();
         validate_identifier(&session_id, "session id")?;
 
-        let mut message = json!({
-            "parts": [{ "type": "text", "text": task.prompt }],
-        });
-        if let Some(model) = task.model {
-            if let Some(object) = message.as_object_mut() {
-                object.insert("model".into(), json!(model));
-            }
-        }
+        // The v2 prompt endpoint takes a plain `text` field. The session's
+        // model is chosen on the session (or by the caller's OpenCode config);
+        // a model id is recorded on the response rather than guessed into an
+        // unknown request shape.
+        let message = json!({ "text": task.prompt });
         let sent = self
             .http
-            .send(HttpRequest::post_json(
-                build_url(&self.base, &format!("/session/{session_id}/message")),
-                message,
-            ))
+            .send(
+                HttpRequest::post_json(
+                    build_url(&self.base, &format!("/api/session/{session_id}/prompt")),
+                    message,
+                )
+                .with_auth(&self.auth),
+            )
             .await?;
         if !sent.is_success() {
             return Err(GatewayError::Unavailable(format!(
@@ -229,6 +237,7 @@ impl OpenCodeApi for HttpOpenCode {
         Ok(json!({
             "taskId": session_id,
             "workspace": task.workspace.to_string_lossy(),
+            "model": task.model,
             "result": sent_value,
         }))
     }
@@ -237,10 +246,13 @@ impl OpenCodeApi for HttpOpenCode {
         validate_identifier(task_id, "task id")?;
         let response = self
             .http
-            .send(HttpRequest::post_json(
-                build_url(&self.base, &format!("/session/{task_id}/abort")),
-                json!({}),
-            ))
+            .send(
+                HttpRequest::post_json(
+                    build_url(&self.base, &format!("/api/session/{task_id}/interrupt")),
+                    json!({}),
+                )
+                .with_auth(&self.auth),
+            )
             .await?;
         if !response.is_success() {
             return Err(GatewayError::Unavailable(format!(
@@ -255,10 +267,11 @@ impl OpenCodeApi for HttpOpenCode {
 /// OpenBot task request as the phone sends it.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OpenBotTaskRequest {
-    #[serde(alias = "agentId")]
+    #[serde(default, alias = "agentId")]
     pub agent_id: String,
+    #[serde(alias = "prompt")]
     pub text: String,
-    #[serde(alias = "requestId")]
+    #[serde(default, alias = "requestId")]
     pub request_id: String,
     #[serde(default)]
     pub requires_approval: bool,
@@ -296,6 +309,8 @@ pub struct HttpOpenBot {
 pub struct OpenBotPolicy {
     pub opt_in: bool,
     pub max_text_bytes: usize,
+    /// Agent that receives a task when the caller does not name one.
+    pub default_agent: Option<String>,
 }
 
 impl HttpOpenBot {
@@ -332,8 +347,21 @@ impl HttpOpenBot {
                 "local scripts opt-in is required before dispatching OpenBot tasks".into(),
             ));
         }
-        validate_identifier(&request.agent_id, "agent id")?;
-        validate_identifier(&request.request_id, "request id")?;
+        let agent_id = if request.agent_id.trim().is_empty() {
+            self.opts
+                .default_agent
+                .clone()
+                .ok_or_else(|| GatewayError::BadRequest("agent_id is required".into()))?
+        } else {
+            request.agent_id.clone()
+        };
+        validate_identifier(&agent_id, "agent id")?;
+        let request_id = if request.request_id.trim().is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            request.request_id.clone()
+        };
+        validate_identifier(&request_id, "request id")?;
         if request.text.trim().is_empty() {
             return Err(GatewayError::BadRequest("text must not be empty".into()));
         }
@@ -348,9 +376,9 @@ impl HttpOpenBot {
             ));
         }
         Ok(OpenBotTask {
-            agent_id: request.agent_id,
+            agent_id,
             text: request.text,
-            request_id: request.request_id,
+            request_id,
         })
     }
 }
@@ -555,9 +583,9 @@ mod tests {
     async fn opencode_submit_creates_session_then_sends_prompt() {
         let root = temp_root("opencode-ok");
         let stub = Arc::new(Stub::new().with(
-            "http://127.0.0.1:4096/session",
+            "http://127.0.0.1:4096/api/session",
             200,
-            json!({"id": "ses_42"}),
+            json!({"data": {"id": "ses_42"}}),
         ));
         let api = HttpOpenCode::new(
             stub.clone(),
@@ -576,8 +604,8 @@ mod tests {
         let result = api.submit(task).await.unwrap();
         assert_eq!(result["taskId"], "ses_42");
         let calls = stub.calls.lock().unwrap().clone();
-        assert_eq!(calls[0], "http://127.0.0.1:4096/session");
-        assert_eq!(calls[1], "http://127.0.0.1:4096/session/ses_42/message");
+        assert_eq!(calls[0], "http://127.0.0.1:4096/api/session");
+        assert_eq!(calls[1], "http://127.0.0.1:4096/api/session/ses_42/prompt");
     }
 
     #[tokio::test]
@@ -601,6 +629,7 @@ mod tests {
         let policy = OpenBotPolicy {
             opt_in: false,
             max_text_bytes: 4096,
+            default_agent: None,
         };
         let api = HttpOpenBot::new(
             stub.clone(),
@@ -628,6 +657,7 @@ mod tests {
             OpenBotPolicy {
                 opt_in: true,
                 max_text_bytes: 4096,
+                default_agent: None,
             },
         );
         let mut risky = request.clone();
@@ -662,6 +692,7 @@ mod tests {
             OpenBotPolicy {
                 opt_in: true,
                 max_text_bytes: 4096,
+                default_agent: None,
             },
         );
         let task = api

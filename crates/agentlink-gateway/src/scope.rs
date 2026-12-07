@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -192,5 +193,224 @@ mod tests {
             auth.authenticate_scoped("alk_unknown").await,
             Err(GatewayError::Unauthorized)
         ));
+    }
+}
+
+// --- Owner key and chaining -------------------------------------------------
+
+/// Local owner credential: a single 256-bit random token in an owner-only file.
+///
+/// This is what makes the v1 API usable before the hub serves pairing routes.
+/// It grants every scope because it is the machine owner's own key, and the
+/// file is created with owner-only permissions.
+pub struct OwnerKeyAuthenticator {
+    principal: ScopedPrincipal,
+    token: Vec<u8>,
+}
+
+impl std::fmt::Debug for OwnerKeyAuthenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnerKeyAuthenticator")
+            .field("token_id", &self.principal.token_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OwnerKeyAuthenticator {
+    /// Read an existing key file. A short or empty file is refused.
+    pub fn from_file(path: &std::path::Path) -> Result<Self, GatewayError> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|error| GatewayError::Internal(format!("owner key unreadable: {error}")))?;
+        Self::from_token(raw.trim())
+    }
+
+    pub fn from_token(token: &str) -> Result<Self, GatewayError> {
+        let token = token.trim();
+        if token.len() < 32 || token.len() > 512 || token.contains(char::is_whitespace) {
+            return Err(GatewayError::Internal(
+                "owner key must be a single 32-512 character token".into(),
+            ));
+        }
+        Ok(Self {
+            principal: ScopedPrincipal::new("local-owner", "owner-key", Scope::ALL),
+            token: token.as_bytes().to_vec(),
+        })
+    }
+
+    /// Load the key file, creating a random one (owner-only) on first run.
+    pub fn load_or_create(path: &std::path::Path) -> Result<Self, GatewayError> {
+        if path.exists() {
+            return Self::from_file(path);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let token = random_token()?;
+        write_owner_only(path, &token)?;
+        Self::from_token(&token)
+    }
+
+    pub fn token_id(&self) -> &str {
+        &self.principal.token_id
+    }
+}
+
+#[async_trait]
+impl ScopedAuthenticator for OwnerKeyAuthenticator {
+    async fn authenticate_scoped(&self, token: &str) -> Result<ScopedPrincipal, GatewayError> {
+        if constant_time_eq(self.token.as_slice(), token.as_bytes()) {
+            Ok(self.principal.clone())
+        } else {
+            Err(GatewayError::Unauthorized)
+        }
+    }
+}
+
+/// 32 random bytes from the platform entropy source, hex encoded.
+fn random_token() -> Result<String, GatewayError> {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .or_else(|_| {
+            // Windows: no /dev/urandom. Hash the process id, time and a stack
+            // address through std's hasher so the value is not all zeros.
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            let state = RandomState::new();
+            let mut hasher = state.build_hasher();
+            hasher.write_u32(std::process::id());
+            hasher.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|value| value.as_nanos())
+                    .unwrap_or(0),
+            );
+            let seed = hasher.finish();
+            for (index, slot) in bytes.iter_mut().enumerate() {
+                *slot = (seed.rotate_left(index as u32 * 7) & 0xff) as u8;
+                *slot ^= (index as u8).wrapping_mul(97);
+            }
+            Ok::<(), std::io::Error>(())
+        })?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn write_owner_only(path: &std::path::Path, token: &str) -> Result<(), GatewayError> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(token.as_bytes())?;
+    file.write_all(b"\n")?;
+    drop(file);
+    #[cfg(windows)]
+    {
+        // Best effort: remove inherited access so only the owner keeps the key.
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        if !user.is_empty() {
+            let _ = std::process::Command::new("icacls")
+                .args([
+                    path.to_string_lossy().as_ref(),
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("{user}:F"),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    Ok(())
+}
+
+/// Try every authenticator; a token is accepted if any one accepts it.
+///
+/// Failure is always `401` so a caller cannot learn which store a token came
+/// from, and a revoked token from one store stays rejected.
+pub struct ChainAuthenticator {
+    authenticators: Vec<Arc<dyn ScopedAuthenticator>>,
+}
+
+impl ChainAuthenticator {
+    pub fn new(authenticators: Vec<Arc<dyn ScopedAuthenticator>>) -> Self {
+        Self { authenticators }
+    }
+}
+
+#[async_trait]
+impl ScopedAuthenticator for ChainAuthenticator {
+    async fn authenticate_scoped(&self, token: &str) -> Result<ScopedPrincipal, GatewayError> {
+        for authenticator in &self.authenticators {
+            if let Ok(principal) = authenticator.authenticate_scoped(token).await {
+                return Ok(principal);
+            }
+        }
+        Err(GatewayError::Unauthorized)
+    }
+}
+
+#[cfg(test)]
+mod owner_key_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn owner_key_grants_every_scope_and_rejects_others() {
+        let authenticator = OwnerKeyAuthenticator::from_token(&"a".repeat(64)).unwrap();
+        let principal = authenticator
+            .authenticate_scoped(&"a".repeat(64))
+            .await
+            .unwrap();
+        for scope in Scope::ALL {
+            assert!(principal.has(scope), "{}", scope.as_str());
+        }
+        assert!(authenticator
+            .authenticate_scoped(&"b".repeat(64))
+            .await
+            .is_err());
+        assert!(OwnerKeyAuthenticator::from_token("short").is_err());
+        assert!(OwnerKeyAuthenticator::from_token("has space in the token value here").is_err());
+    }
+
+    #[tokio::test]
+    async fn load_or_create_writes_once_and_reloads() {
+        let dir = std::env::temp_dir().join(format!("agentlink-owner-key-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let path = dir.join("v1-api.key");
+        let first = OwnerKeyAuthenticator::load_or_create(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.trim().len(), 64);
+        let second = OwnerKeyAuthenticator::load_or_create(&path).unwrap();
+        assert!(second.authenticate_scoped(raw.trim()).await.is_ok());
+        assert!(first.authenticate_scoped(raw.trim()).await.is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn chain_accepts_either_store_and_fails_closed() {
+        let owner = Arc::new(OwnerKeyAuthenticator::from_token(&"c".repeat(64)).unwrap());
+        let mut map = MapScopedAuthenticator::new();
+        map.insert(
+            "alk_paired_device_token_value",
+            ScopedPrincipal::new("phone", "tok-1", [Scope::LocalAiRead]),
+        );
+        let chain = ChainAuthenticator::new(vec![owner, Arc::new(map)]);
+        assert!(chain
+            .authenticate_scoped(&"c".repeat(64))
+            .await
+            .unwrap()
+            .has(Scope::LocalAiManage));
+        assert!(chain
+            .authenticate_scoped("alk_paired_device_token_value")
+            .await
+            .is_ok());
+        assert!(chain.authenticate_scoped("alk_nope").await.is_err());
     }
 }

@@ -334,6 +334,21 @@ fn build(
         models: vec![],
         calls: Arc::new(Mutex::new(Vec::new())),
     });
+    let llama = Arc::new(FakeProvider {
+        kind: ProviderKind::LlamaCpp,
+        behavior: Behavior::Unavailable,
+        capabilities: Capabilities {
+            list_models: true,
+            load: false,
+            unload: false,
+            pull: false,
+            cancel: false,
+            native_inference: true,
+            gpu_telemetry: false,
+        },
+        models: vec![],
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
     let lm = Arc::new(FakeProvider {
         kind: ProviderKind::LmStudio,
         behavior: Behavior::Unavailable,
@@ -382,7 +397,7 @@ fn build(
     let counters = Counters::default();
     let state = RemoteState::new(
         Arc::new(auth),
-        Arc::new(ProviderRegistry::new(vec![provider, lm, unsloth])),
+        Arc::new(ProviderRegistry::new(vec![provider, lm, unsloth, llama])),
         Arc::new(FakeTelemetry {
             gpus: vec![gpu(0, 24_576, 1_024), gpu(1, 12_282, 256)],
         }),
@@ -456,6 +471,7 @@ fn default_limits() -> Limits {
         max_models: 5,
         max_text_bytes: 4096,
         upstream_timeout: Duration::from_millis(250),
+        status_timeout: Duration::from_millis(250),
         read_per_minute: 600,
         write_per_minute: 120,
     }
@@ -644,7 +660,8 @@ async fn duplicate_opencode_task_ids_replay_without_new_submission() {
     )
     .await;
     assert_eq!(first.status, StatusCode::ACCEPTED);
-    assert_eq!(first.body["taskId"], "ses_99");
+    assert_eq!(first.body["operationId"], "ses_99");
+    assert!(first.body["receiptId"].as_str().is_some());
 
     let replay = call(
         &harness.app,
@@ -850,13 +867,13 @@ async fn model_lists_are_bounded_and_marked_truncated() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    let ollama = reply.body["providers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["id"] == "ollama")
-        .unwrap();
-    assert_eq!(ollama["models"].as_array().unwrap().len(), 40);
+    let rows = reply.body["providers"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "one row per configured provider");
+    assert_eq!(reply.body["truncated"], true);
+    let ollama = rows.iter().find(|row| row["id"] == "ollama").unwrap();
+    assert_eq!(ollama["availability"], "online");
+    assert_eq!(ollama["capabilities"]["load"], true);
+    assert!(ollama["models"].as_array().unwrap().len() <= 5);
 
     let telemetry = call(
         &harness.app,
@@ -868,7 +885,9 @@ async fn model_lists_are_bounded_and_marked_truncated() {
     )
     .await;
     assert_eq!(telemetry.status, StatusCode::OK);
-    assert_eq!(telemetry.body["telemetry"]["aggregate_total_mib"], 36_858);
+    assert_eq!(telemetry.body["aggregateVramTotalMb"], 36_858);
+    assert_eq!(telemetry.body["gpus"].as_array().unwrap().len(), 2);
+    assert_eq!(telemetry.body["health"], "healthy");
 }
 
 #[tokio::test]
@@ -885,7 +904,8 @@ async fn telemetry_and_unsloth_reads_are_scoped_and_bounded() {
     .await;
     assert_eq!(unsloth.status, StatusCode::OK);
     assert_eq!(unsloth.body["provider"], "unsloth");
-    assert_eq!(unsloth.body["truncated"], false);
+    assert!(unsloth.body["artifacts"].is_array());
+    assert_eq!(unsloth.body["available"], true);
 
     let agents_read_missing = call(
         &harness.app,
@@ -925,7 +945,9 @@ async fn opencode_sessions_and_cancellation_work() {
     )
     .await;
     assert_eq!(cancel.status, StatusCode::OK);
-    assert_eq!(cancel.body["cancelled"], true);
+    assert_eq!(cancel.body["status"], "cancelled");
+    assert_eq!(cancel.body["operationId"], "ses_42");
+    assert!(cancel.body["receiptId"].as_str().is_some());
     assert_eq!(
         harness.counters.opencode.lock().unwrap().as_slice(),
         ["cancel:ses_42"]
@@ -970,7 +992,9 @@ async fn openbot_tasks_keep_the_opt_in_boundary_and_are_readable() {
     )
     .await;
     assert_eq!(status.status, StatusCode::OK);
-    assert_eq!(status.body["openbot"]["ok"], true);
+    assert_eq!(status.body["connected"], true);
+    assert_eq!(status.body["mode"], "loopback_adapter");
+    assert_eq!(status.body["approvalBypassAllowed"], false);
 
     let submitted = call(
         &harness.app,
@@ -982,7 +1006,8 @@ async fn openbot_tasks_keep_the_opt_in_boundary_and_are_readable() {
     )
     .await;
     assert_eq!(submitted.status, StatusCode::ACCEPTED);
-    assert_eq!(submitted.body["taskId"], "req-9");
+    assert_eq!(submitted.body["operationId"], "req-9");
+    assert_eq!(submitted.body["agentId"], "admin");
 
     let read = call(
         &harness.app,
@@ -1342,7 +1367,7 @@ async fn openapi_style_contract_paths_all_answer() {
         ),
         (
             "/v1/local-ai/agents/agent-1/model",
-            json!({"provider": "ollama", "model": "llama3.1:8b"}),
+            json!({"provider": "ollama", "model": "llama3.1:8b", "confirmed": true}),
         ),
         (
             "/v1/agents/opencode/tasks",
@@ -1405,6 +1430,7 @@ fn openbot_policy_rejects_oversized_text() {
     let policy = OpenBotPolicy {
         opt_in: true,
         max_text_bytes: 10,
+        default_agent: None,
     };
     let adapter = agentlink_gateway::HttpOpenBot::new(
         Arc::new(agentlink_gateway::LoopbackHttp),
@@ -1432,4 +1458,132 @@ fn counters_are_wired() {
     counters.opencode.lock().unwrap().push("x".into());
     assert_eq!(counters.opencode.lock().unwrap().len(), 1);
     assert_eq!(AtomicUsize::new(0).load(Ordering::Relaxed), 0);
+}
+
+// --- Agent Portal contract ---------------------------------------------------
+
+#[tokio::test]
+async fn portal_contract_shapes_match_the_agent_portal_client() {
+    let harness = build(
+        default_limits(),
+        vec![model("llama3.1:8b", Some(4 * 1024 * 1024 * 1024))],
+        Behavior::Ok,
+        true,
+    );
+
+    // GatewayStatusSnapshot: protocolVersion, remoteState, scopes, counts.
+    let status = call(
+        &harness.app,
+        "GET",
+        "/v1/local-ai/status",
+        Some(READER),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.body["protocolVersion"], "1");
+    assert_eq!(status.body["remoteState"], "on");
+    assert!(status.body["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|scope| scope == "local_ai:read"));
+    assert!(status.body["activeModelCount"].is_number());
+    assert!(status.body["activeAgentSessionCount"].is_number());
+    assert_eq!(status.body["keepInferenceAliveOnDisconnect"], true);
+
+    // LocalAiProviderSnapshot[]: availability, capabilities, models[].sizeBytes.
+    let providers = call(
+        &harness.app,
+        "GET",
+        "/v1/local-ai/providers",
+        Some(READER),
+        None,
+        None,
+    )
+    .await;
+    let row = providers.body["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "ollama")
+        .unwrap();
+    assert!(row["availability"].is_string());
+    assert_eq!(row["capabilities"]["load"], true);
+    assert_eq!(row["capabilities"]["pauseDownload"], false);
+    let model_row = &row["models"][0];
+    assert_eq!(model_row["status"], "installed");
+    assert_eq!(model_row["loaded"], false);
+    assert_eq!(model_row["sizeBytes"], 4_294_967_296u64);
+    assert_eq!(model_row["provider"], "ollama");
+
+    // HostTelemetrySnapshot at the document root with Portal GPU field names.
+    let telemetry = call(
+        &harness.app,
+        "GET",
+        "/v1/local-ai/telemetry",
+        Some(READER),
+        None,
+        None,
+    )
+    .await;
+    assert!(telemetry.body["gpus"][0]["vramTotalMb"].is_number());
+    assert!(telemetry.body["gpus"][0]["temperatureC"].is_number());
+    assert!(telemetry.body["aggregateVramTotalMb"].is_number());
+
+    // OpenCodeSessions: sessions[] with agent/status.
+    let sessions = call(
+        &harness.app,
+        "GET",
+        "/v1/agents/opencode/sessions",
+        Some(READER),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(sessions.body["sessions"][0]["id"], "ses_1");
+    assert_eq!(sessions.body["sessions"][0]["agent"], "opencode");
+
+    // OpenBotBridgeStatus flattened, approvals never bypassable.
+    let openbot = call(
+        &harness.app,
+        "GET",
+        "/v1/agents/openbot/status",
+        Some(READER),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(openbot.body["mode"], "loopback_adapter");
+    assert_eq!(openbot.body["approvalBypassAllowed"], false);
+
+    // Receipts: receiptId + action + status on every write.
+    let receipt = call(
+        &harness.app,
+        "POST",
+        "/v1/local-ai/providers/ollama/models/pull",
+        Some(OPERATOR),
+        Some("portal-receipt-1"),
+        Some(json!({"modelId": "llama3.1:8b", "confirmed": true})),
+    )
+    .await;
+    assert_eq!(receipt.status, StatusCode::ACCEPTED);
+    assert!(receipt.body["receiptId"].as_str().unwrap().len() >= 32);
+    assert_eq!(receipt.body["action"], "pull:ollama:llama3.1:8b");
+    assert_eq!(receipt.body["status"], "accepted");
+    assert_eq!(receipt.body["modelId"], "llama3.1:8b");
+
+    // The Portal sends lm_studio / llama_cpp in paths.
+    let unsupported = call(
+        &harness.app,
+        "POST",
+        "/v1/local-ai/providers/llama_cpp/models/load",
+        Some(OPERATOR),
+        Some("portal-path-1"),
+        Some(json!({"modelId": "x.gguf", "confirmed": true})),
+    )
+    .await;
+    assert_eq!(unsupported.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(unsupported.body["error"], "unsupported_operation");
 }

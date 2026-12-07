@@ -48,7 +48,8 @@ impl ProviderKind {
             ProviderKind::Ollama => "http://127.0.0.1:11434",
             ProviderKind::LmStudio => "http://127.0.0.1:1234",
             ProviderKind::Unsloth => "http://127.0.0.1:8888",
-            ProviderKind::LlamaCpp => "http://127.0.0.1:8080",
+            // The host's llama-server listens on 8787 (verified on this machine).
+            ProviderKind::LlamaCpp => "http://127.0.0.1:8787",
         }
     }
 
@@ -480,7 +481,7 @@ impl CapabilityProbe for PythonProbe {
     async fn has_python_module(&self, module: &str) -> bool {
         let program = if cfg!(windows) { "python" } else { "python3" };
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(5),
             tokio::process::Command::new(program)
                 .args(["-c", &format!("import {module}")])
                 .stdin(std::process::Stdio::null())
@@ -612,6 +613,7 @@ impl ProviderAdapter for UnslothAdapter {
 pub struct LlamaCppAdapter {
     http: Arc<dyn HttpTransport>,
     endpoint: String,
+    api_key: Option<String>,
 }
 
 impl LlamaCppAdapter {
@@ -619,6 +621,22 @@ impl LlamaCppAdapter {
         Self {
             http,
             endpoint: endpoint.into(),
+            api_key: None,
+        }
+    }
+
+    /// llama-server is started with `--api-key-file`, so `/health` is open and
+    /// `/v1/models` needs the bearer key. The key stays in memory.
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        let key = api_key.into();
+        self.api_key = if key.is_empty() { None } else { Some(key) };
+        self
+    }
+
+    fn authorized(&self, request: HttpRequest) -> HttpRequest {
+        match &self.api_key {
+            Some(key) => request.with_bearer(key),
+            None => request,
         }
     }
 }
@@ -666,7 +684,7 @@ impl ProviderAdapter for LlamaCppAdapter {
         let mut models = Vec::new();
         if let Ok(response) = self
             .http
-            .send(HttpRequest::get(build_url(&self.endpoint, "/v1/models")))
+            .send(self.authorized(HttpRequest::get(build_url(&self.endpoint, "/v1/models"))))
             .await
         {
             if response.is_success() {
@@ -740,6 +758,11 @@ impl ProviderRegistry {
 
     /// Windows/host defaults. Nothing is contacted until a request arrives.
     pub fn host_defaults(http: Arc<dyn HttpTransport>) -> Self {
+        Self::host_defaults_with(http, None)
+    }
+
+    /// Host defaults with an explicit llama.cpp bearer key.
+    pub fn host_defaults_with(http: Arc<dyn HttpTransport>, llamacpp_key: Option<String>) -> Self {
         Self::new(vec![
             Arc::new(OllamaAdapter::new(
                 http.clone(),
@@ -754,10 +777,11 @@ impl ProviderRegistry {
                 Arc::new(PythonProbe),
                 ProviderKind::Unsloth.default_endpoint(),
             )),
-            Arc::new(LlamaCppAdapter::new(
-                http,
-                ProviderKind::LlamaCpp.default_endpoint(),
-            )),
+            Arc::new(match llamacpp_key {
+                Some(key) => LlamaCppAdapter::new(http, ProviderKind::LlamaCpp.default_endpoint())
+                    .with_api_key(key),
+                None => LlamaCppAdapter::new(http, ProviderKind::LlamaCpp.default_endpoint()),
+            }),
         ])
     }
 
@@ -786,12 +810,15 @@ impl ProviderRegistry {
         })
     }
 
+    /// Probe every provider concurrently so one slow runtime cannot delay the
+    /// whole status view.
     pub async fn snapshots(&self) -> Vec<ProviderSnapshot> {
-        let mut out = Vec::new();
-        for adapter in &self.adapters {
-            out.push(adapter.snapshot().await);
-        }
-        out
+        let probes = self
+            .adapters
+            .iter()
+            .map(|adapter| adapter.snapshot())
+            .collect::<Vec<_>>();
+        futures::future::join_all(probes).await
     }
 }
 

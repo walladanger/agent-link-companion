@@ -7,6 +7,7 @@
 //! `/v1/health`, and the remote ingress on `hub.remote_port` (default 18766),
 //! belong to `agentlink-gateway`.
 
+mod remote;
 mod wiring;
 
 use std::env;
@@ -123,6 +124,26 @@ async fn run(args: Args) -> Result<(), Error> {
         }
     });
 
+    // Authenticated remote v1 API on loopback. A failure here is logged and
+    // does not stop the hub: health, the admin pipe and the tray stay up.
+    let remote_config =
+        remote::from_env(&paths, config.hub.remote_port, &config.agents.allowed_roots);
+    let remote_shutdown = shutdown_rx.clone();
+    let remote_task = match remote::start(remote_config, &log_dir, remote_shutdown).await {
+        Ok(started) => {
+            tracing::info!(
+                listen = %started.listen,
+                key = %started.key_file.display(),
+                "authenticated v1 API listening on loopback"
+            );
+            Some(started.task)
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "v1 API not started");
+            None
+        }
+    };
+
     tracing::info!(
         version = VERSION,
         config = %paths.config_file.display(),
@@ -131,9 +152,8 @@ async fn run(args: Args) -> Result<(), Error> {
         listen = %addr,
         "agentlink-hub started"
     );
-    // WIRING(agentlink-gateway): serve /v1/* besides /v1/health, and open the
-    // remote ingress on config.hub.remote_port (default 18766) so Pause can
-    // close that listener without touching local or LAN traffic.
+    // agentlink-gateway serves the authenticated /v1 API on loopback above.
+    // The remote ingress for tunnels is that same loopback listener.
     // WIRING(agentlink-agents): scan manifests under paths.agents_dir.
     // WIRING(agentlink-supervisor): job-object supervisor.
     // WIRING(agentlink-pairing): device tokens in the state database.
@@ -147,6 +167,9 @@ async fn run(args: Args) -> Result<(), Error> {
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), health_task).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), pipe_task).await;
+    if let Some(task) = remote_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+    }
     let _ = fs::remove_file(&paths.endpoint_file);
     Ok(())
 }
@@ -197,6 +220,9 @@ Usage:
 
 Loads %APPDATA%\\AgentLink\\config.toml, writes logs, and listens on the
 per-user admin pipe. GET /v1/health is served on 127.0.0.1:18765 by default.
+The authenticated v1 API (local AI, agents, MCP) is served on
+127.0.0.1:<hub.remote_port> (default 18766) with an owner key at
+%LOCALAPPDATA%\\AgentLink\\v1-api.key (see docs/REMOTE-GATEWAY-TRACKER.md).
 A second copy exits with \"already running\" and status {EXIT_ALREADY_RUNNING}."
     );
 }

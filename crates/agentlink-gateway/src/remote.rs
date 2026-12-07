@@ -29,6 +29,7 @@ use crate::agents::{OpenBotApi, OpenBotTaskRequest, OpenCodeApi, OpenCodeTaskReq
 use crate::audit::AuditLog;
 use crate::error::GatewayError;
 use crate::mcp::{self, McpBackend, McpOutcome};
+use crate::portal;
 use crate::providers::{ProviderAdapter, ProviderRegistry};
 use crate::redact::redact;
 use crate::scope::{Scope, ScopedAuthenticator, ScopedPrincipal};
@@ -40,6 +41,8 @@ pub struct Limits {
     pub max_models: usize,
     pub max_text_bytes: usize,
     pub upstream_timeout: Duration,
+    /// Deadline for the aggregate status view, which must stay responsive.
+    pub status_timeout: Duration,
     pub read_per_minute: u32,
     pub write_per_minute: u32,
 }
@@ -51,6 +54,7 @@ impl Default for Limits {
             max_models: 200,
             max_text_bytes: 1024 * 1024,
             upstream_timeout: Duration::from_secs(20),
+            status_timeout: Duration::from_secs(6),
             read_per_minute: 600,
             write_per_minute: 120,
         }
@@ -66,6 +70,7 @@ pub struct RemoteState {
     openbot: Arc<dyn OpenBotApi>,
     audit: AuditLog,
     idempotency: Arc<IdempotencyStore>,
+    openbot_default_agent: Option<String>,
     read_limiter: Arc<RateLimiter>,
     write_limiter: Arc<RateLimiter>,
     limits: Limits,
@@ -97,10 +102,17 @@ impl RemoteState {
             openbot,
             audit,
             idempotency: Arc::new(IdempotencyStore::new(Duration::from_secs(3600))),
+            openbot_default_agent: None,
             read_limiter,
             write_limiter,
             limits,
         }
+    }
+
+    /// Agent used when an OpenBot task omits the agent id (Portal payloads do).
+    pub fn with_openbot_default_agent(mut self, agent_id: impl Into<String>) -> Self {
+        self.openbot_default_agent = Some(agent_id.into());
+        self
     }
 
     pub fn with_limiters(
@@ -114,9 +126,24 @@ impl RemoteState {
     }
 
     fn provider(&self, id: &str) -> Result<Arc<dyn ProviderAdapter>, ApiError> {
+        let canonical = portal::canonical_provider_id(id)
+            .ok_or_else(|| ApiError::not_found(format!("unknown provider {id}")))?;
         self.providers
-            .get(id)
+            .get(canonical)
             .ok_or_else(|| ApiError::not_found(format!("unknown provider {id}")))
+    }
+
+    /// Like [`Self::bounded`] but with the aggregate-status deadline and a
+    /// fallback value, so a slow host probe never fails the whole status call.
+    async fn bounded_or<T>(
+        &self,
+        future: impl std::future::Future<Output = Result<T, GatewayError>>,
+        fallback: T,
+    ) -> T {
+        match tokio::time::timeout(self.limits.status_timeout, future).await {
+            Ok(Ok(value)) => value,
+            Ok(Err(_)) | Err(_) => fallback,
+        }
     }
 
     async fn bounded<T>(
@@ -131,16 +158,6 @@ impl RemoteState {
                 "the local service did not answer in time",
             )),
         }
-    }
-
-    fn providers_payload(&self, snapshots: Vec<crate::providers::ProviderSnapshot>) -> Value {
-        let total = snapshots.len();
-        let capped: Vec<_> = snapshots.into_iter().take(self.limits.max_models).collect();
-        json!({
-            "providers": capped,
-            "count": total,
-            "truncated": total > self.limits.max_models,
-        })
     }
 }
 
@@ -510,6 +527,24 @@ fn bool_field(body: &Value, key: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn bool_field_any(body: &Value, keys: &[&str]) -> bool {
+    keys.iter().any(|key| bool_field(body, key))
+}
+
+/// Accept the gateway's own field name and the Portal's (`model` / `modelId`).
+fn text_field_any<'a>(body: &'a Value, keys: &[&str]) -> Result<&'a str, ApiError> {
+    for key in keys {
+        if let Ok(value) = text_field(body, key) {
+            return Ok(value);
+        }
+    }
+    Err(ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_body",
+        format!("{} is required", keys.join(" or ")),
+    ))
+}
+
 // --- Handlers ---------------------------------------------------------------
 
 async fn local_ai_status(
@@ -519,25 +554,41 @@ async fn local_ai_status(
     let principal = principal_of(&request)?;
     require(&principal, Scope::LocalAiRead)?;
     let snapshots = state
-        .bounded(async { Ok::<_, GatewayError>(state.providers.snapshots().await) })
-        .await?;
-    let available: Vec<&str> = snapshots
-        .iter()
-        .filter(|snapshot| snapshot.available)
-        .map(|snapshot| snapshot.id)
-        .collect();
-    let models: usize = snapshots.iter().map(|snapshot| snapshot.models.len()).sum();
+        .bounded_or(
+            async { Ok::<_, GatewayError>(state.providers.snapshots().await) },
+            Vec::new(),
+        )
+        .await;
+    let offline = crate::telemetry::TelemetrySnapshot {
+        available: false,
+        detail: "telemetry did not answer in time".into(),
+        gpus: Vec::new(),
+        host: None,
+        aggregate_total_mib: 0,
+        aggregate_used_mib: 0,
+        aggregate_free_mib: 0,
+    };
     let telemetry = state
-        .bounded(async { Ok::<_, GatewayError>(state.telemetry.snapshot().await) })
-        .await?;
-    Ok(Json(json!({
-        "ok": true,
-        "providers": { "available": available, "count": snapshots.len() },
-        "models": models,
-        "telemetryAvailable": telemetry.available,
-        "gpus": telemetry.gpus.len(),
-        "hostMemoryFreeMib": telemetry.host.as_ref().map(|host| host.available_mib),
-    })))
+        .bounded_or(
+            async { Ok::<_, GatewayError>(state.telemetry.snapshot().await) },
+            offline,
+        )
+        .await;
+    let sessions = state
+        .bounded_or(state.opencode.sessions(), serde_json::Value::Null)
+        .await
+        .get("data")
+        .or(None)
+        .and_then(|rows| rows.as_array())
+        .map(|rows| rows.len())
+        .unwrap_or(0);
+    let granted: Vec<Scope> = Scope::ALL
+        .into_iter()
+        .filter(|scope| principal.has(*scope))
+        .collect();
+    Ok(Json(portal::status(
+        &snapshots, &telemetry, &granted, sessions,
+    )))
 }
 
 async fn local_ai_providers(
@@ -549,7 +600,12 @@ async fn local_ai_providers(
     let snapshots = state
         .bounded(async { Ok::<_, GatewayError>(state.providers.snapshots().await) })
         .await?;
-    Ok(Json(state.providers_payload(snapshots)))
+    let total = snapshots.len();
+    let rows: Vec<Value> = snapshots
+        .iter()
+        .map(|snapshot| portal::provider_row_bounded(snapshot, state.limits.max_models))
+        .collect();
+    Ok(Json(portal::providers(&rows, total)))
 }
 
 async fn local_ai_telemetry(
@@ -561,7 +617,7 @@ async fn local_ai_telemetry(
     let snapshot = state
         .bounded(async { Ok::<_, GatewayError>(state.telemetry.snapshot().await) })
         .await?;
-    Ok(Json(json!({ "telemetry": snapshot })))
+    Ok(Json(portal::telemetry(&snapshot)))
 }
 
 async fn unsloth_models(
@@ -574,22 +630,11 @@ async fn unsloth_models(
     let snapshot = state
         .bounded(async { Ok::<_, GatewayError>(adapter.snapshot().await) })
         .await?;
-    let truncated = snapshot.models.len() > state.limits.max_models;
-    let models: Vec<_> = snapshot
-        .models
+    let python_native = snapshot
+        .notes
         .iter()
-        .take(state.limits.max_models)
-        .cloned()
-        .collect();
-    Ok(Json(json!({
-        "provider": "unsloth",
-        "available": snapshot.available,
-        "detail": snapshot.detail,
-        "capabilities": snapshot.capabilities,
-        "models": models,
-        "truncated": truncated,
-        "notes": snapshot.notes,
-    })))
+        .any(|note| note.contains("Native Unsloth Python package detected"));
+    Ok(Json(portal::unsloth_artifacts(&snapshot, python_native)))
 }
 
 async fn provider_model_operation(
@@ -617,8 +662,8 @@ async fn provider_model_operation(
     let route = format!("{method} {}:{operation}", "/v1/local-ai/providers");
     let print = fingerprint(&route, &body);
     let parsed = parse_body(&body, &state.limits)?;
-    let model = text_field(&parsed, "model")?.to_string();
-    let confirmed = bool_field(&parsed, "confirm");
+    let model = text_field_any(&parsed, &["model", "modelId"])?.to_string();
+    let confirmed = bool_field_any(&parsed, &["confirm", "confirmed"]);
 
     match state.idempotency.reserve(&key, print) {
         Reservation::Replay { status, body } => return Ok((status_code(status), Json(body))),
@@ -632,7 +677,14 @@ async fn provider_model_operation(
         Reservation::Reserved => {}
     }
 
-    if adapter.kind().id() == "lmstudio" || adapter.kind().id() == "llamacpp" {
+    let capabilities = adapter.capabilities();
+    let supported = match operation.as_str() {
+        "load" => capabilities.load,
+        "unload" => capabilities.unload,
+        "pull" => capabilities.pull,
+        _ => false,
+    };
+    if !supported {
         state.idempotency.release(&key);
         return Err(ApiError::new(
             StatusCode::NOT_IMPLEMENTED,
@@ -648,7 +700,7 @@ async fn provider_model_operation(
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "confirmation_required",
-            "set confirm:true to acknowledge a disruptive or large operation",
+            "set confirmed:true to acknowledge a disruptive or large operation",
         ));
     }
 
@@ -668,10 +720,7 @@ async fn provider_model_operation(
                     .unwrap_or(0)
             }
         };
-        let target = parsed
-            .get("gpu")
-            .and_then(|value| value.as_u64())
-            .map(|value| value as u32);
+        let target = placement_gpu(&parsed);
         let plan = state
             .bounded(async { Ok(state.telemetry.plan_vram(required_mib, target).await) })
             .await?;
@@ -694,13 +743,21 @@ async fn provider_model_operation(
         let result = state
             .bounded(async { adapter.load(&model, target).await })
             .await?;
-        let body = json!({
-            "provider": adapter.kind().id(),
-            "operation": "load",
-            "model": model,
-            "vram": plan,
-            "result": result,
-        });
+        let action = format!("load:{}:{model}", adapter.kind().id());
+        let mut body = portal::receipt(
+            &action,
+            "accepted",
+            None,
+            format!("{model} accepted for load on {}", adapter.kind().id()),
+        );
+        if let Some(object) = body.as_object_mut() {
+            object.insert("provider".into(), json!(adapter.kind().id()));
+            object.insert("operation".into(), json!("load"));
+            object.insert("model".into(), json!(model));
+            object.insert("modelId".into(), json!(model));
+            object.insert("vram".into(), json!(plan));
+            object.insert("result".into(), result);
+        }
         state.idempotency.complete(&key, print, 202, body.clone());
         return Ok((StatusCode::ACCEPTED, Json(body)));
     }
@@ -717,12 +774,23 @@ async fn provider_model_operation(
             return Err(ApiError::not_found(format!("unknown operation {other}")));
         }
     };
-    let body = json!({
-        "provider": adapter.kind().id(),
-        "operation": operation,
-        "model": model,
-        "result": result,
-    });
+    let action = format!("{operation}:{}:{model}", adapter.kind().id());
+    let mut body = portal::receipt(
+        &action,
+        "accepted",
+        None,
+        format!(
+            "{model} accepted for {operation} on {}",
+            adapter.kind().id()
+        ),
+    );
+    if let Some(object) = body.as_object_mut() {
+        object.insert("provider".into(), json!(adapter.kind().id()));
+        object.insert("operation".into(), json!(operation));
+        object.insert("model".into(), json!(model));
+        object.insert("modelId".into(), json!(model));
+        object.insert("result".into(), result);
+    }
     state.idempotency.complete(&key, print, 202, body.clone());
     Ok((StatusCode::ACCEPTED, Json(body)))
 }
@@ -769,7 +837,11 @@ async fn cancel_operation(
             )
         })?;
     let parsed = parse_body(&body, &state.limits)?;
-    let provider_id = text_field(&parsed, "provider")?.to_string();
+    let provider_id = text_field_any(&parsed, &["provider", "providerId"])?.to_string();
+    let action = parsed
+        .get("action")
+        .and_then(|value| value.as_str())
+        .unwrap_or("cancel");
     let adapter = state.provider(&provider_id)?;
     let print = fingerprint("/v1/local-ai/operations/:id/cancel", &body);
     match state.idempotency.reserve(&key, print) {
@@ -783,13 +855,29 @@ async fn cancel_operation(
         }
         Reservation::Reserved => {}
     }
+    if action == "pause" {
+        state.idempotency.release(&key);
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported_operation",
+            format!("{provider_id} cannot pause a download; only cancel is supported"),
+        ));
+    }
     match state
         .bounded(async { adapter.cancel(&operation_id).await })
         .await
     {
         Ok(result) => {
-            let value =
-                json!({ "operationId": operation_id, "provider": provider_id, "result": result });
+            let mut value = portal::receipt(
+                &format!("cancel:{operation_id}"),
+                "cancelled",
+                Some(operation_id.clone()),
+                format!("operation {operation_id} cancelled on {provider_id}"),
+            );
+            if let Some(object) = value.as_object_mut() {
+                object.insert("provider".into(), json!(provider_id));
+                object.insert("result".into(), result);
+            }
             state.idempotency.complete(&key, print, 200, value.clone());
             Ok(Json(value))
         }
@@ -818,8 +906,9 @@ async fn assign_agent_model(
             )
         })?;
     let parsed = parse_body(&body, &state.limits)?;
-    let provider_id = text_field(&parsed, "provider")?.to_string();
-    let model = text_field(&parsed, "model")?.to_string();
+    let provider_id = text_field_any(&parsed, &["provider", "providerId"])?.to_string();
+    let model = text_field_any(&parsed, &["model", "modelId"])?.to_string();
+    let confirmed = bool_field_any(&parsed, &["confirm", "confirmed"]);
     let adapter = state.provider(&provider_id)?;
     let print = fingerprint(&format!("/v1/local-ai/agents/{agent_id}/model"), &body);
     match state.idempotency.reserve(&key, print) {
@@ -834,10 +923,7 @@ async fn assign_agent_model(
         Reservation::Reserved => {}
     }
 
-    let gpu = parsed
-        .get("gpu")
-        .and_then(|value| value.as_u64())
-        .map(|value| value as u32);
+    let gpu = placement_gpu(&parsed);
     let snapshot = state
         .bounded(async { Ok::<_, GatewayError>(adapter.snapshot().await) })
         .await?;
@@ -872,17 +958,32 @@ async fn assign_agent_model(
             format!("{provider_id} does not expose model load over HTTP"),
         ));
     }
+    if !confirmed {
+        state.idempotency.release(&key);
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "confirmation_required",
+            "set confirmed:true to move an agent onto a different model",
+        ));
+    }
     let result = state
         .bounded(async { adapter.load(&model, gpu).await })
         .await?;
-    let value = json!({
-        "agentId": agent_id,
-        "provider": provider_id,
-        "model": model,
-        "gpu": plan.target_gpu,
-        "vram": plan,
-        "result": result,
-    });
+    let mut value = portal::receipt(
+        &format!("assign:{agent_id}:{model}"),
+        "completed",
+        None,
+        format!("agent {agent_id} assigned to {model} on {provider_id}"),
+    );
+    if let Some(object) = value.as_object_mut() {
+        object.insert("agentId".into(), json!(agent_id));
+        object.insert("provider".into(), json!(provider_id));
+        object.insert("model".into(), json!(model));
+        object.insert("modelId".into(), json!(model));
+        object.insert("gpu".into(), json!(plan.target_gpu));
+        object.insert("vram".into(), json!(plan));
+        object.insert("result".into(), result);
+    }
     state.idempotency.complete(&key, print, 200, value.clone());
     Ok((StatusCode::OK, Json(value)))
 }
@@ -894,7 +995,7 @@ async fn opencode_sessions(
     let principal = principal_of(&request)?;
     require(&principal, Scope::AgentsRead)?;
     let sessions = state.bounded(state.opencode.sessions()).await?;
-    Ok(Json(json!({ "opencode": sessions })))
+    Ok(Json(portal::opencode_sessions(&sessions)))
 }
 
 async fn opencode_task(
@@ -945,8 +1046,25 @@ async fn opencode_task(
             return Err(error);
         }
     };
-    state.idempotency.complete(&key, print, 202, result.clone());
-    Ok((StatusCode::ACCEPTED, Json(result)))
+    let mut value = portal::receipt(
+        "opencode:task:submit",
+        "accepted",
+        result
+            .get("taskId")
+            .and_then(|task| task.as_str())
+            .map(str::to_string),
+        result
+            .get("taskId")
+            .and_then(|task| task.as_str())
+            .map(|task| format!("OpenCode task {task} queued"))
+            .unwrap_or_else(|| "OpenCode task queued".to_string()),
+    );
+    if let Some(object) = value.as_object_mut() {
+        object.insert("provider".into(), json!("opencode"));
+        object.insert("payload".into(), result);
+    }
+    state.idempotency.complete(&key, print, 202, value.clone());
+    Ok((StatusCode::ACCEPTED, Json(value)))
 }
 
 async fn opencode_cancel(
@@ -971,8 +1089,17 @@ async fn opencode_cancel(
     }
     match state.bounded(state.opencode.cancel(&task_id)).await {
         Ok(result) => {
-            state.idempotency.complete(&key, print, 200, result.clone());
-            Ok(Json(result))
+            let mut value = portal::receipt(
+                &format!("opencode:task:cancel:{task_id}"),
+                "cancelled",
+                Some(task_id.clone()),
+                format!("OpenCode task {task_id} cancelled"),
+            );
+            if let Some(object) = value.as_object_mut() {
+                object.insert("payload".into(), result);
+            }
+            state.idempotency.complete(&key, print, 200, value.clone());
+            Ok(Json(value))
         }
         Err(error) => {
             state.idempotency.release(&key);
@@ -988,7 +1115,11 @@ async fn openbot_status(
     let principal = principal_of(&request)?;
     require(&principal, Scope::AgentsRead)?;
     let status = state.bounded(state.openbot.status()).await?;
-    Ok(Json(json!({ "openbot": status })))
+    let opt_in = status
+        .get("optIn")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    Ok(Json(portal::openbot_status(&status, opt_in)))
 }
 
 async fn openbot_task(
@@ -1019,13 +1150,18 @@ async fn openbot_task(
         }
         Reservation::Reserved => {}
     }
-    let parsed: OpenBotTaskRequest = serde_json::from_slice(&body).map_err(|_| {
+    let mut parsed: OpenBotTaskRequest = serde_json::from_slice(&body).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_body",
-            "agent_id, text and request_id are required",
+            "text (or prompt) is required",
         )
     })?;
+    if parsed.agent_id.trim().is_empty() {
+        if let Some(default_agent) = &state.openbot_default_agent {
+            parsed.agent_id = default_agent.clone();
+        }
+    }
     let prepared = match state.openbot.prepare_for_request(parsed) {
         Ok(task) => task,
         Err(error) => {
@@ -1033,6 +1169,8 @@ async fn openbot_task(
             return Err(ApiError::from(error));
         }
     };
+    let task_id = prepared.request_id.clone();
+    let agent_id = prepared.agent_id.clone();
     let result = match state.bounded(state.openbot.submit(prepared)).await {
         Ok(result) => result,
         Err(error) => {
@@ -1040,8 +1178,22 @@ async fn openbot_task(
             return Err(error);
         }
     };
-    state.idempotency.complete(&key, print, 202, result.clone());
-    Ok((StatusCode::ACCEPTED, Json(result)))
+    let mut value = portal::receipt(
+        "openbot:task:submit",
+        "accepted",
+        result
+            .get("taskId")
+            .and_then(|task| task.as_str())
+            .map(str::to_string)
+            .or(Some(task_id)),
+        format!("OpenBot task queued for agent {agent_id}"),
+    );
+    if let Some(object) = value.as_object_mut() {
+        object.insert("agentId".into(), json!(agent_id));
+        object.insert("payload".into(), result);
+    }
+    state.idempotency.complete(&key, print, 202, value.clone());
+    Ok((StatusCode::ACCEPTED, Json(value)))
 }
 
 async fn openbot_task_status(
@@ -1053,6 +1205,25 @@ async fn openbot_task_status(
     require(&principal, Scope::AgentsRead)?;
     let task = state.bounded(state.openbot.task(&task_id)).await?;
     Ok(Json(task))
+}
+
+/// Accept `gpu: 0` and the Portal's `gpuPlacement: {gpuIndices: [0]}`.
+fn placement_gpu(body: &Value) -> Option<u32> {
+    body.get("gpu")
+        .and_then(|value| value.as_u64())
+        .or_else(|| {
+            body.get("gpuPlacement")
+                .or_else(|| body.get("gpu_placement"))
+                .and_then(|placement| {
+                    placement
+                        .get("gpuIndices")
+                        .or_else(|| placement.get("gpu_indices"))
+                })
+                .and_then(|indices| indices.as_array())
+                .and_then(|indices| indices.first())
+                .and_then(|value| value.as_u64())
+        })
+        .map(|value| value as u32)
 }
 
 fn status_code(status: u16) -> StatusCode {
@@ -1289,17 +1460,35 @@ pub fn router(state: RemoteState) -> Router {
 pub async fn serve_loopback(
     addr: std::net::SocketAddr,
     state: RemoteState,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), GatewayError> {
     if !addr.ip().is_loopback() {
         return Err(GatewayError::Forbidden(
             "the v1 API must bind to a loopback address".into(),
         ));
     }
-    let app = router(state);
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|error| GatewayError::Internal(format!("failed to bind {addr}: {error}")))?;
+    serve_loopback_listener(listener, state, shutdown).await
+}
+
+/// Serve on an already-bound listener, so the caller can report the real port.
+pub async fn serve_loopback_listener(
+    listener: TcpListener,
+    state: RemoteState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), GatewayError> {
+    if !listener
+        .local_addr()
+        .map(|addr| addr.ip().is_loopback())
+        .unwrap_or(false)
+    {
+        return Err(GatewayError::Forbidden(
+            "the v1 API must bind to a loopback address".into(),
+        ));
+    }
+    let app = router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown.wait_for(|stop| *stop).await;

@@ -52,6 +52,7 @@ mod fs;
 mod http_client;
 mod mcp;
 mod paths;
+mod portal;
 mod protocol_shim;
 mod providers;
 mod redact;
@@ -76,15 +77,22 @@ pub use auth::{Authenticator, DeviceIdentity, MapAuthenticator};
 pub use error::GatewayError;
 pub use events::{GatewayEvent, PermissionAudience};
 pub use fake::{FakeAcpAgent, PromptMode};
-pub use http_client::{HttpRequest, HttpResponse, HttpTransport, LoopbackHttp};
+pub use http_client::{HttpAuth, HttpRequest, HttpResponse, HttpTransport, LoopbackHttp};
 pub use paths::{default_log_dir, default_state_dir};
 pub use protocol_shim::{ClientFrame, RuntimeMode, RuntimeState};
 pub use providers::{
-    Capabilities, ModelRecord, ProviderAdapter, ProviderKind, ProviderRegistry, ProviderSnapshot,
+    Capabilities, LlamaCppAdapter, LmStudioAdapter, ModelRecord, OllamaAdapter, ProviderAdapter,
+    ProviderKind, ProviderRegistry, ProviderSnapshot, PythonProbe, UnslothAdapter,
 };
-pub use remote::{router as v1_router, serve_loopback as serve_v1, Limits, RemoteState};
+pub use remote::{
+    router as v1_router, serve_loopback as serve_v1, serve_loopback_listener as serve_v1_listener,
+    Limits, RemoteState,
+};
 pub use runtime::{PendingPermissionInfo, PermissionOptionInfo, RuntimeInfo};
-pub use scope::{MapScopedAuthenticator, Scope, ScopedAuthenticator, ScopedPrincipal};
+pub use scope::{
+    ChainAuthenticator, MapScopedAuthenticator, OwnerKeyAuthenticator, Scope, ScopedAuthenticator,
+    ScopedPrincipal,
+};
 pub use server::{Gateway, GatewayConfig, PauseFor, RemoteStatus};
 pub use telemetry::{
     plan_vram_from, GpuSample, HostMetrics, SystemTelemetry, TelemetrySnapshot, TelemetrySource,
