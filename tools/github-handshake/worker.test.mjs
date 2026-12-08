@@ -14,17 +14,18 @@ test('posts a valid handshake', () => {
   );
 });
 
-test('persistent duplicate prevention', () => {
+test('a persisted receipt resumes finalization without another comment', () => {
   const store = { receipts: { [key]: { id: '0123456789abcdef' } } };
-  assert.deepEqual(planAction(store, key, false, verdict), { action: 'skip', reason: 'duplicate' });
+  assert.deepEqual(planAction(store, key, false, verdict), { action: 'finalize' });
 });
 
-test('restart: a receipt already posted by the worker is not re-posted', () => {
-  assert.deepEqual(planAction({ receipts: {} }, key, true, verdict), { action: 'skip', reason: 'already-posted' });
+test('a receipt posted before a restart resumes finalization without another comment', () => {
+  assert.deepEqual(planAction({ receipts: {} }, key, true, verdict), { action: 'finalize' });
 });
 
 test('invalid or cancelled handshake is ignored, never executed', () => {
-  assert.deepEqual(planAction({ receipts: {} }, key, false, null), { action: 'ignore' });
+  const store = { receipts: { [key]: { id: verdict.id } } };
+  assert.deepEqual(planAction(store, key, true, null), { action: 'ignore' });
 });
 
 test('loadConfig parses config.example.json with a Windows backslash home path', () => {
