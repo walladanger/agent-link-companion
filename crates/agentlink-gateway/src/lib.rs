@@ -42,29 +42,63 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+mod agents;
+mod assignments;
 mod audit;
 mod auth;
 mod error;
 mod events;
 mod fake;
 mod fs;
+mod http_client;
+mod mcp;
 mod paths;
+mod portal;
 mod protocol_shim;
+mod providers;
 mod redact;
+mod remote;
 mod replay;
 mod runtime;
+mod scope;
 mod server;
+mod telemetry;
 mod terminal;
 
 pub use agent::{
     AgentCommand, AgentFactory, AgentSpawn, CommandLine, SpawnedAgent, StaticCommands,
     StdioAgentFactory,
 };
+pub use agents::{
+    resolve_workspace, HttpOpenBot, HttpOpenCode, OpenBotApi, OpenBotPolicy, OpenBotTask,
+    OpenBotTaskRequest, OpenCodeApi, OpenCodeTask, OpenCodeTaskRequest,
+};
+pub use assignments::{
+    AgentAssignment, AssignmentStore, FileAssignmentStore, MemoryAssignmentStore,
+};
+pub use audit::AuditLog;
 pub use auth::{Authenticator, DeviceIdentity, MapAuthenticator};
 pub use error::GatewayError;
 pub use events::{GatewayEvent, PermissionAudience};
 pub use fake::{FakeAcpAgent, PromptMode};
+pub use http_client::{HttpAuth, HttpRequest, HttpResponse, HttpTransport, LoopbackHttp};
 pub use paths::{default_log_dir, default_state_dir};
 pub use protocol_shim::{ClientFrame, RuntimeMode, RuntimeState};
+pub use providers::{
+    Capabilities, LlamaCppAdapter, LmStudioAdapter, ModelRecord, OllamaAdapter, ProviderAdapter,
+    ProviderKind, ProviderRegistry, ProviderSnapshot, PythonProbe, UnslothAdapter,
+};
+pub use remote::{
+    router as v1_router, serve_loopback as serve_v1, serve_loopback_listener as serve_v1_listener,
+    Limits, RemoteState,
+};
 pub use runtime::{PendingPermissionInfo, PermissionOptionInfo, RuntimeInfo};
+pub use scope::{
+    ChainAuthenticator, MapScopedAuthenticator, OwnerKeyAuthenticator, Scope, ScopedAuthenticator,
+    ScopedPrincipal,
+};
 pub use server::{Gateway, GatewayConfig, PauseFor, RemoteStatus};
+pub use telemetry::{
+    plan_vram_from, GpuSample, HostMetrics, SystemTelemetry, TelemetrySnapshot, TelemetrySource,
+    VramPlan,
+};

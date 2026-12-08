@@ -66,6 +66,7 @@ dependencies = [
  "axum 0.7.9",
  "deranged",
  "futures",
+ "getrandom 0.2.17",
  "hyper-util",
  "serde",
  "serde_json",
@@ -74,6 +75,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-tungstenite 0.26.2",
+ "tower",
  "tracing",
  "uuid",
 ]
@@ -83,6 +85,7 @@ name = "agentlink-hub"
 version = "0.1.0"
 dependencies = [
  "agentlink-core",
+ "agentlink-gateway",
  "agentlink-protocol",
  "serde_json",
  "tempfile",
@@ -195,10 +198,6 @@ dependencies = [
  "tracing",
  "windows 0.58.0",
 ]
-
-[[package]]
-name = "agentlink-tray-placeholder"
-version = "0.0.0"
 
 [[package]]
 name = "aho-corasick"

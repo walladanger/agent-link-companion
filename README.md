@@ -28,12 +28,12 @@ packaging/, installer/      NSIS installer, updater, winget, supply chain (WP-14
 apps/tray                   Tray app (separate package; optional until it lands)
 ```
 
-The workspace `members` list is `crates/*` plus `apps/tray/src-tauri`. New Rust components belong in their own crate under `crates/` and are picked up by the glob. `apps/tray` is owned by the Tray package; while it is absent, run `packaging/ensure-workspace.ps1` (or `.sh`) to create the local placeholder the manifest needs, or run the package you are testing with `-p`. The placeholder is never committed.
+The workspace `members` list is `crates/*`. New Rust components belong in their own crate under `crates/` and are picked up by the glob. `apps/tray` is owned by the Tray package and returns to the members list with its manifest; until then run `packaging/ensure-workspace.ps1` (or `.sh`) to verify the manifest loads from a clean checkout.
 
 ## Build
 
 ```bash
-packaging/ensure-workspace.ps1   # once, while apps/tray is absent
+packaging/ensure-workspace.ps1   # verifies the manifest loads
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
