@@ -2,9 +2,8 @@
 //
 // Polls ONE allowed repository for `agent-handshake` labeled issues, validates
 // the fixed PING/PONG handshake using the pure `evaluateHandshake` module, and
-// posts a fixed `PONG <id>` receipt. It never starts a process, invokes a model,
-// or evaluates arbitrary issue content — issue text is treated strictly as
-// untrusted input and is never echoed or executed.
+// posts a fixed `PONG <id>` receipt through the GitHub CLI. Issue text is
+// treated as untrusted input and is never echoed or executed.
 //
 // The original unrestricted `agent-task` dispatcher (tools/github-task-queue)
 // MUST remain disabled until a separate security review authorizes it. This
@@ -24,8 +23,7 @@ import { evaluateHandshake } from "./handshake.mjs";
 //   verdict         - evaluateHandshake result, or null (invalid/cancelled)
 export function planAction(store, key, alreadyPosted, verdict) {
   if (verdict === null) return { action: "ignore" };
-  if (store.receipts[key]) return { action: "skip", reason: "duplicate" };
-  if (alreadyPosted) return { action: "skip", reason: "already-posted" };
+  if (store.receipts[key] || alreadyPosted) return { action: "finalize" };
   return { action: "post", receipt: verdict.receipt };
 }
 
@@ -72,12 +70,12 @@ function main() {
   // Restart safety: true when a comment authored by the expected worker account
   // already carries our exact receipt (prevents re-posting after a crash).
   function receiptAlreadyPosted(number, receipt) {
-    try {
-      const comments = JSON.parse(gh(["api", `repos/${cfg.repo}/issues/${number}/comments`]));
-      return comments.some((c) => c.body === receipt && c.user.login === cfg.workerAccount);
-    } catch {
-      return false;
-    }
+    const pages = JSON.parse(gh([
+      "api", `repos/${cfg.repo}/issues/${number}/comments?per_page=100`, "--paginate", "--slurp",
+    ]));
+    return pages.some((comments) =>
+      comments.some((comment) => comment.body === receipt && comment.user?.login === cfg.workerAccount)
+    );
   }
 
   function postReceipt(number, receipt) {
@@ -100,23 +98,30 @@ function main() {
     const plan = planAction(
       store,
       key,
-      verdict === null ? false : receiptAlreadyPosted(number, verdict.receipt),
+      verdict !== null && !store.receipts[key] && receiptAlreadyPosted(number, verdict.receipt),
       verdict,
     );
 
-    if (plan.action === "post") {
-      postReceipt(number, plan.receipt);
-      addLabel(number, cfg.doneLabel);
-      closeIssue(number);
-      store.receipts[key] = { id: verdict.id, number, receipt: plan.receipt, postedAt: new Date().toISOString() };
-      save(store);
-      audit({ event: "receipt", number, id: verdict.id });
-    } else if (plan.action === "skip") {
-      audit({ event: plan.reason, number });
-    } else {
+    if (plan.action === "ignore") {
       // Invalid handshake, unauthorized author, or cancelled. Never echo content.
       audit({ event: "ignored", number, author: issue.author?.login });
+      return;
     }
+
+    if (plan.action === "post") {
+      postReceipt(number, plan.receipt);
+    }
+    if (!store.receipts[key]) {
+      store.receipts[key] = { id: verdict.id, number, receipt: verdict.receipt, postedAt: new Date().toISOString() };
+      save(store);
+    }
+
+    // Retry these steps independently of receipt delivery.
+    if (!issue.labels.some((label) => label.name === cfg.doneLabel)) {
+      addLabel(number, cfg.doneLabel);
+    }
+    closeIssue(number);
+    audit({ event: "receipt", number, id: verdict.id });
   }
 
   function listCandidates() {
