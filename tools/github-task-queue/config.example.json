@@ -1,0 +1,12 @@
+{
+  "allowedRepos": ["walladanger/agent-link-companion"],
+  "allowedSubmitters": ["walladanger"],
+  "taskLabel": "agent-task",
+  "cancelLabel": "agent-cancelled",
+  "doneLabel": "agent-done",
+  "pollIntervalMs": 30000,
+  "taskStore": "%USERPROFILE%/.agentlink/tasks.json",
+  "auditLog": "%USERPROFILE%/.agentlink/audit.jsonl",
+  "targetAgent": "opencode",
+  "maxConcurrent": 2
+}

@@ -40,15 +40,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Allow the workspace manifest to load
+      - name: Verify the workspace manifest loads
         shell: pwsh
         run: ./packaging/ensure-workspace.ps1
 
-      - name: Test security crate
+      - name: Test the gateway and hub
+        run: cargo test -p agentlink-gateway -p agentlink-hub
+
+      - name: Test the security crate
         run: cargo test -p agentlink-security
 
-      - name: Release-build security crate
-        run: cargo build --release -p agentlink-security
+      - name: Release-build the intended payload
+        run: |
+          cargo build --release -p agentlink-hub
+          cargo build --release -p agentlink-security
 
       - name: cargo-deny
         shell: pwsh
