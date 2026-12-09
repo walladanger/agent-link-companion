@@ -34,9 +34,10 @@ allow = [
 ]
 confidence-threshold = 0.8
 # Mozilla CA root data bundled by ureq. The NSIS payload includes the agreement.
+# cargo-deny 0.18.5 identifies exception crates by "name", not "crate".
 exceptions = [
-  { crate = "webpki-roots", version = "=0.26.11", allow = ["CDLA-Permissive-2.0"] },
-  { crate = "webpki-roots", version = "=1.0.12", allow = ["CDLA-Permissive-2.0"] },
+  { name = "webpki-roots", version = "=0.26.11", allow = ["CDLA-Permissive-2.0"] },
+  { name = "webpki-roots", version = "=1.0.12", allow = ["CDLA-Permissive-2.0"] },
 ]
 
 [bans]
