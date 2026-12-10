@@ -206,11 +206,11 @@ impl ReplayBuffer {
             .map(|v| v.len())
             .unwrap_or(0);
         if !self.make_spill_room(len + 1) {
-            // Over the spill cap: keep the frame in memory instead of growing
-            // the file. Memory stays bounded by max_frames/max_bytes.
-            self.mem_bytes = self.mem_bytes.saturating_add(frame.bytes);
-            self.mem.push_front(frame);
-            return false;
+            // The frame exceeds the whole spill cap on its own, so there is no
+            // bounded home for it: drop it (oldest-first overflow). Pushing it
+            // back into `mem` would leave `mem` over `max_frames`/`max_bytes`
+            // and let it grow without bound on every later push.
+            return true;
         }
         if self.ensure_file().is_err() {
             self.mem_bytes = self.mem_bytes.saturating_add(frame.bytes);
@@ -427,5 +427,22 @@ mod tests {
         buf.ack(buf.last_seq());
         assert_eq!(buf.spill_bytes, 0);
         assert!(buf.after(0).is_empty());
+    }
+
+    #[test]
+    fn oversize_frames_are_dropped_so_memory_stays_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        // Spill cap smaller than any single frame, so frames cannot spill:
+        // they must be dropped, not pushed back into `mem` (which would grow
+        // without bound). `max_frames = 4` keeps the bound tight.
+        let mut buf = ReplayBuffer::open(dir.path().join("big.jsonl"), 4, 64 * 1024 * 1024, 60);
+        for i in 0..200 {
+            buf.push_acp(json!({"n": i, "pad": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}));
+        }
+        assert_eq!(buf.mem.len(), 4, "memory must stay bounded at max_frames");
+        let frames = buf.after(0);
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames.first().unwrap().seq, 197);
+        assert_eq!(frames.last().unwrap().body["msg"]["n"], 199);
     }
 }

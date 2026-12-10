@@ -386,28 +386,35 @@ impl GatewayInner {
     /// because a draining socket may hold the handle open briefly on Windows.
     async fn watch_exits(self: Arc<Self>) {
         let mut events = self.events.subscribe();
-        while let Ok(event) = events.recv().await {
-            if let GatewayEvent::RuntimeState {
-                runtime_id,
-                state: crate::protocol_shim::RuntimeState::Exited,
-                ..
-            } = event
-            {
-                self.runtimes.lock().await.remove(&runtime_id);
-                let path = self
-                    .config
-                    .replay_dir
-                    .join(format!("{runtime_id}.replay.jsonl"));
-                tokio::spawn(async move {
-                    for _ in 0..6 {
-                        match std::fs::remove_file(&path) {
-                            Ok(()) => return,
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-                            Err(_) => {}
+        loop {
+            match events.recv().await {
+                Ok(GatewayEvent::RuntimeState {
+                    runtime_id,
+                    state: crate::protocol_shim::RuntimeState::Exited,
+                    ..
+                }) => {
+                    self.runtimes.lock().await.remove(&runtime_id);
+                    let path = self
+                        .config
+                        .replay_dir
+                        .join(format!("{runtime_id}.replay.jsonl"));
+                    tokio::spawn(async move {
+                        for _ in 0..6 {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => return,
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                                Err(_) => {}
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
                         }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                });
+                    });
+                }
+                Ok(_) => {}
+                // A lagging subscriber must not end the loop permanently: F2 map
+                // removal and F5 file deletion would silently stop for the life of
+                // the hub. Skip the missed batch and keep draining.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     }

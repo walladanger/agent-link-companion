@@ -160,10 +160,10 @@ Fix, three parts:
 1. **Live-window cap.** `ReplayBuffer::open` takes `max_spill_bytes`
    (`GatewayConfig::max_replay_spill_bytes`, default 64 MiB per runtime).
    Before each spill write the buffer drops the oldest live records until the
-   new frame fits; a single frame larger than the whole cap stays in memory,
-   which is itself bounded by `max_frames`/`max_bytes`. Acknowledged and
-   dropped bytes are tracked separately (`spill_bytes`, `dead_bytes`) so the
-   accounting stays honest.
+   new frame fits; a single frame larger than the whole cap is dropped rather
+   than kept in memory, so neither memory nor disk grows without bound.
+   Acknowledged and dropped bytes are tracked separately (`spill_bytes`,
+   `dead_bytes`) so the accounting stays honest.
 2. **Dead-prefix compaction.** `maybe_compact` now also runs when the dead
    prefix exceeds the cap (not only at 64 records), from both `ack` and
    `spill_overflow`. The physical file therefore stays bounded at roughly
