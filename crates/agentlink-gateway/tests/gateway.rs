@@ -26,6 +26,7 @@ struct TestHub {
     fake: FakeAcpAgent,
     root: PathBuf,
     log_dir: PathBuf,
+    replay_dir: PathBuf,
     outside: PathBuf,
 }
 
@@ -49,7 +50,7 @@ async fn boot_with(
     config.remote_addr = "127.0.0.1:0".parse().unwrap();
     config.lan_addr = Some("127.0.0.2:0".parse().unwrap());
     config.log_dir = log_dir.clone();
-    config.replay_dir = replay_dir;
+    config.replay_dir = replay_dir.clone();
     config.detached_idle_ttl = ttl;
     config.max_replay_frames = max_frames;
     config.keepalive = Duration::from_secs(3600);
@@ -62,6 +63,7 @@ async fn boot_with(
         fake,
         root,
         log_dir,
+        replay_dir,
         outside,
     }
 }
@@ -239,17 +241,20 @@ fn stop_reason(frame: &Value) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
+/// Waits for a runtime to reach `state`. Returns the info, or `None` when an
+/// exited runtime has already been removed from the routing map (F2: removal
+/// is itself proof of exit).
 async fn wait_state(
     gateway: &Gateway,
     id: &str,
     state: RuntimeState,
-) -> agentlink_gateway::RuntimeInfo {
+) -> Option<agentlink_gateway::RuntimeInfo> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if let Some(info) = gateway.runtime(id).await {
-            if info.state == state {
-                return info;
-            }
+        match gateway.runtime(id).await {
+            Some(info) if info.state == state => return Some(info),
+            None if state == RuntimeState::Exited => return None,
+            _ => {}
         }
         if tokio::time::Instant::now() > deadline {
             let info = gateway.runtime(id).await;
@@ -595,6 +600,82 @@ async fn detached_busy_runtime_is_not_reaped_and_idle_one_is() {
     hub.gateway.shutdown().await;
 }
 
+/// An exited runtime must leave the routing map (F2): no longer listed for
+/// its owner, new attaches rejected with 404, and its replay spill file
+/// deleted from disk (F5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exited_runtime_leaves_the_routing_map_and_its_replay_file() {
+    // A tiny frame cap forces the buffer to spill, so the replay file exists.
+    let hub = boot_with(
+        Duration::from_secs(3600),
+        2,
+        agentlink_gateway::PermissionAudience::Both,
+    )
+    .await;
+    let created = create_runtime(&hub).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    hub.fake.set_mode(PromptMode::Complete {
+        chunks: vec!["one".into(), "two".into()],
+    });
+    let mut phone = connect_stream(hub.gateway.local_addr(), &id, Some(0), Some(TOKEN)).await;
+    send_json(
+        &mut phone,
+        &json!({"t":"acp","msg":{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"sess_fake","prompt":[]}}}),
+    )
+    .await;
+    let _ = frames_until(&mut phone, |frame| stop_reason(frame) == Some("end_turn")).await;
+    drop(phone);
+
+    let replay_file = hub.replay_dir.join(format!("{id}.replay.jsonl"));
+    assert!(replay_file.exists(), "the buffer must have spilled to disk");
+
+    let (status, _) = http(
+        hub.gateway.local_addr(),
+        "DELETE",
+        &format!("/v1/runtimes/{id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // The exit watcher removes the entry; removal is proof of exit.
+    wait_state(&hub.gateway, &id, RuntimeState::Exited).await;
+
+    let (status, text) = http(
+        hub.gateway.local_addr(),
+        "GET",
+        "/v1/runtimes",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let listed: Value = serde_json::from_str(&text).unwrap();
+    assert!(!listed["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|runtime| runtime["id"] == id));
+
+    // A new attach is rejected before the upgrade with an HTTP 404.
+    let mut request = format!("ws://{}/v1/runtimes/{id}/stream", hub.gateway.local_addr())
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {TOKEN}").parse().unwrap());
+    assert!(connect_async(request).await.is_err(), "attach to an exited runtime must fail");
+
+    // The replay spill file is deleted (the cleanup task retries briefly).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while replay_file.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "replay file was not deleted");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    hub.gateway.shutdown().await;
+}
+
 /// Closing the newest socket must not detach or reap the runtime while an
 /// older socket remains live: the older socket still holds the runtime
 /// attached, so it must stay `Ready` until that socket closes too.
@@ -654,7 +735,9 @@ async fn permission_while_detached_is_answerable_from_the_tray() {
     })
     .await;
     drop(phone);
-    let info = wait_state(&hub.gateway, &id, RuntimeState::Detached).await;
+    let info = wait_state(&hub.gateway, &id, RuntimeState::Detached)
+        .await
+        .expect("runtime still routable while detached");
     assert_eq!(info.pending_permissions.len(), 1);
     let request_id = info.pending_permissions[0].request_id.clone();
     tokio::time::sleep(Duration::from_millis(500)).await;

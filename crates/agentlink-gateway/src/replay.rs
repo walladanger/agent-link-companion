@@ -31,6 +31,13 @@ pub struct ReplayBuffer {
     spill: Option<File>,
     spill_index: Vec<SpillRec>,
     spill_start: usize,
+    /// Total bytes currently held in the spill file (from `spill_start` on).
+    spill_bytes: usize,
+    /// Bytes of dropped records still sitting before `spill_start`; they are
+    /// reclaimed by compaction once they exceed the cap, which bounds the
+    /// physical file at roughly twice `max_spill_bytes` plus one frame.
+    dead_bytes: usize,
+    max_spill_bytes: usize,
 }
 
 struct Stored {
@@ -46,7 +53,7 @@ struct SpillRec {
 }
 
 impl ReplayBuffer {
-    pub fn open(path: PathBuf, max_frames: usize, max_bytes: usize) -> Self {
+    pub fn open(path: PathBuf, max_frames: usize, max_bytes: usize, max_spill_bytes: usize) -> Self {
         Self {
             mem: VecDeque::new(),
             mem_bytes: 0,
@@ -58,6 +65,9 @@ impl ReplayBuffer {
             spill: None,
             spill_index: Vec::new(),
             spill_start: 0,
+            spill_bytes: 0,
+            dead_bytes: 0,
+            max_spill_bytes: max_spill_bytes.max(1),
         }
     }
 
@@ -99,11 +109,9 @@ impl ReplayBuffer {
                 self.mem_bytes = self.mem_bytes.saturating_sub(frame.bytes);
             }
         }
-        while self
-            .spill_index
-            .get(self.spill_start)
-            .is_some_and(|rec| rec.seq <= seq)
-        {
+        while let Some(rec) = self.spill_index.get(self.spill_start).filter(|rec| rec.seq <= seq) {
+            self.spill_bytes = self.spill_bytes.saturating_sub(rec.len as usize);
+            self.dead_bytes += rec.len as usize;
             self.spill_start += 1;
         }
         self.maybe_compact();
@@ -162,9 +170,38 @@ impl ReplayBuffer {
                 break;
             }
         }
+        // Dropped spill records accumulate a dead file prefix; reclaim it
+        // here (not only on ack) so the physical file stays bounded while a
+        // phone keeps receiving without acknowledging.
+        self.maybe_compact();
+    }
+
+    /// Drop the oldest spilled records until `frame` fits under the spill
+    /// byte cap. Returns false when even a single frame exceeds the cap; the
+    /// caller then keeps it in memory (which is itself bounded by
+    /// `max_frames`/`max_bytes`).
+    fn make_spill_room(&mut self, bytes: usize) -> bool {
+        while self.spill_bytes + bytes > self.max_spill_bytes && self.spill_start < self.spill_index.len() {
+            let rec = &self.spill_index[self.spill_start];
+            self.spill_bytes = self.spill_bytes.saturating_sub(rec.len as usize);
+            self.dead_bytes += rec.len as usize;
+            self.spill_start += 1;
+        }
+        if self.spill_bytes + bytes > self.max_spill_bytes {
+            return false;
+        }
+        true
     }
 
     fn write_spill(&mut self, frame: Stored) -> bool {
+        let len = serde_json::to_vec(&frame.body).map(|v| v.len()).unwrap_or(0);
+        if !self.make_spill_room(len + 1) {
+            // Over the spill cap: keep the frame in memory instead of growing
+            // the file. Memory stays bounded by max_frames/max_bytes.
+            self.mem_bytes = self.mem_bytes.saturating_add(frame.bytes);
+            self.mem.push_front(frame);
+            return false;
+        }
         if self.ensure_file().is_err() {
             self.mem_bytes = self.mem_bytes.saturating_add(frame.bytes);
             self.mem.push_front(frame);
@@ -190,11 +227,13 @@ impl ReplayBuffer {
             self.mem.push_front(frame);
             return false;
         }
+        let len = bytes.len() as u32 + 1; // the trailing newline
         self.spill_index.push(SpillRec {
             seq: frame.seq,
             offset,
-            len: bytes.len() as u32,
+            len,
         });
+        self.spill_bytes += len as usize;
         true
     }
 
@@ -223,8 +262,11 @@ impl ReplayBuffer {
         serde_json::from_slice(&buf).ok()
     }
 
+    /// Rewrites the spill file with only the live records. Runs when enough
+    /// records have been dropped (by count or by bytes) that the dead prefix
+    /// would otherwise let the physical file grow past ~2x the cap.
     fn maybe_compact(&mut self) {
-        if self.spill_start < 64 {
+        if self.spill_start < 64 && self.dead_bytes <= self.max_spill_bytes {
             return;
         }
         let recs: Vec<(u64, u64, u32)> = self.spill_index[self.spill_start..]
@@ -252,6 +294,8 @@ impl ReplayBuffer {
         }
         self.spill_index.clear();
         self.spill_start = 0;
+        self.spill_bytes = 0;
+        self.dead_bytes = 0;
         for frame in live {
             let _ = self.write_spill(frame);
         }
@@ -266,7 +310,8 @@ mod tests {
     #[test]
     fn replays_in_order_and_ack_trims() {
         let dir = tempfile::tempdir().unwrap();
-        let mut buf = ReplayBuffer::open(dir.path().join("r.jsonl"), 100, 1024 * 1024);
+        let mut buf =
+            ReplayBuffer::open(dir.path().join("r.jsonl"), 100, 1024 * 1024, 64 * 1024 * 1024);
         let a = buf.push_acp(json!({"n": 1}));
         let b = buf.push_acp(json!({"n": 2}));
         let c = buf.push_state(json!("ready"));
@@ -288,7 +333,7 @@ mod tests {
     fn spills_to_disk_and_replays_everything() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spill.jsonl");
-        let mut buf = ReplayBuffer::open(path.clone(), 3, 20 * 1024 * 1024);
+        let mut buf = ReplayBuffer::open(path.clone(), 3, 20 * 1024 * 1024, 64 * 1024 * 1024);
         for i in 0..10 {
             buf.push_acp(json!({"n": i}));
         }
@@ -309,11 +354,56 @@ mod tests {
     #[test]
     fn byte_cap_spills() {
         let dir = tempfile::tempdir().unwrap();
-        let mut buf = ReplayBuffer::open(dir.path().join("b.jsonl"), 10_000, 80);
+        let mut buf = ReplayBuffer::open(dir.path().join("b.jsonl"), 10_000, 80, 64 * 1024 * 1024);
         for i in 0..6 {
             buf.push_acp(json!({"n": i, "pad": "xxxxxxxxxxxxxxxx"}));
         }
         assert!(buf.spilled_len() > 0);
         assert_eq!(buf.after(0).len(), 6);
+    }
+
+    #[test]
+    fn spill_file_stays_under_the_byte_cap_and_drops_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        // A small memory byte cap forces frames into the spill file; a 120-byte
+        // spill cap then holds only a few of them.
+        let mut buf = ReplayBuffer::open(dir.path().join("cap.jsonl"), 10_000, 80, 120);
+        for i in 0..8 {
+            buf.push_acp(json!({"n": i}));
+        }
+        let frames = buf.after(0);
+        // The newest frames survive; the oldest spilled ones were dropped.
+        assert!(frames.len() >= 3, "newest frames must survive: {frames:?}");
+        assert!(frames.len() < 8, "the cap must drop old spill records: {frames:?}");
+        let seqs: Vec<u64> = frames.iter().map(|f| f.seq).collect();
+        let mut ordered = seqs.clone();
+        ordered.sort_unstable();
+        assert_eq!(seqs, ordered);
+        assert_eq!(frames.last().unwrap().body["msg"]["n"], 7);
+
+        // Keep pushing without any ack: the dead file prefix must be compacted
+        // away, so the physical file stays bounded at ~2x the cap plus a frame.
+        for i in 8..40 {
+            buf.push_acp(json!({"n": i}));
+        }
+        let frames = buf.after(0);
+        assert_eq!(frames.last().unwrap().body["msg"]["n"], 39);
+        let file_len = std::fs::metadata(dir.path().join("cap.jsonl")).map(|m| m.len()).unwrap_or(0);
+        assert!(file_len <= 120 * 2 + 64, "spill file grew to {file_len} bytes");
+    }
+
+    #[test]
+    fn ack_keeps_the_spill_byte_accounting_honest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buf = ReplayBuffer::open(dir.path().join("acc.jsonl"), 3, 64 * 1024 * 1024, 512);
+        for i in 0..8 {
+            buf.push_acp(json!({"n": i}));
+        }
+        let before = buf.spill_bytes;
+        assert!(before > 0);
+        // Ack everything: the live spill window empties and so does its byte count.
+        buf.ack(buf.last_seq());
+        assert_eq!(buf.spill_bytes, 0);
+        assert!(buf.after(0).is_empty());
     }
 }

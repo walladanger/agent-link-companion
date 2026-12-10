@@ -114,6 +114,9 @@ pub(crate) struct OpenParams {
     pub stderr_log: Option<PathBuf>,
     pub max_frames: usize,
     pub max_bytes: usize,
+    /// Total spill-file bytes a runtime may hold on disk before the oldest
+    /// spilled records are dropped (F5).
+    pub max_spill_bytes: usize,
     pub initialize_timeout: Duration,
     pub hub_version: String,
     pub audience: PermissionAudience,
@@ -153,6 +156,7 @@ pub(crate) async fn open_runtime(
         replay_path: params.replay_path,
         max_frames: params.max_frames,
         max_bytes: params.max_bytes,
+        max_spill_bytes: params.max_spill_bytes,
         audience: params.audience,
         log_methods: params.log_methods,
         audit,
@@ -271,6 +275,7 @@ struct Launch {
     replay_path: PathBuf,
     max_frames: usize,
     max_bytes: usize,
+    max_spill_bytes: usize,
     audience: PermissionAudience,
     log_methods: bool,
     audit: AuditLog,
@@ -284,6 +289,7 @@ fn launch(launch: Launch) -> StartedRuntime {
         launch.replay_path,
         launch.max_frames,
         launch.max_bytes,
+        launch.max_spill_bytes,
     )));
     let (snap_tx, snap_rx) = watch::channel(RuntimeSnapshot {
         info: RuntimeInfo {

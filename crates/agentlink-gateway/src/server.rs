@@ -61,6 +61,9 @@ pub struct GatewayConfig {
     pub auth_timeout: Duration,
     pub max_replay_frames: usize,
     pub max_replay_bytes: usize,
+    /// Total spill-file bytes a runtime may hold on disk before the oldest
+    /// spilled records are dropped (F5).
+    pub max_replay_spill_bytes: usize,
     pub hub_version: String,
     pub protocol: String,
     pub permission_audience: PermissionAudience,
@@ -84,6 +87,7 @@ impl GatewayConfig {
             auth_timeout: Duration::from_secs(5),
             max_replay_frames: 10_000,
             max_replay_bytes: 20 * 1024 * 1024,
+            max_replay_spill_bytes: 64 * 1024 * 1024,
             hub_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol: "1".to_string(),
             permission_audience: PermissionAudience::Both,
@@ -158,6 +162,11 @@ impl Gateway {
 
         let reaper = inner.clone();
         tokio::spawn(async move { reaper.reap_loop().await });
+
+        // F2: exited runtimes must leave the routing map, otherwise they stay
+        // listable and attachable for the life of the hub.
+        let exits = inner.clone();
+        tokio::spawn(async move { exits.watch_exits().await });
 
         Ok(Self {
             inner,
@@ -354,6 +363,36 @@ impl GatewayInner {
         }
     }
 
+    /// Removes a runtime from the routing map once its exit frame has been
+    /// broadcast, and schedules deletion of its replay spill file. Live
+    /// sockets keep their own entry clones, so they still drain the exit
+    /// frame; new attaches get 404 (F2). The file is deleted with retries
+    /// because a draining socket may hold the handle open briefly on Windows.
+    async fn watch_exits(self: Arc<Self>) {
+        let mut events = self.events.subscribe();
+        while let Ok(event) = events.recv().await {
+            if let GatewayEvent::RuntimeState {
+                runtime_id,
+                state: crate::protocol_shim::RuntimeState::Exited,
+                ..
+            } = event
+            {
+                self.runtimes.lock().await.remove(&runtime_id);
+                let path = self.config.replay_dir.join(format!("{runtime_id}.replay.jsonl"));
+                tokio::spawn(async move {
+                    for _ in 0..6 {
+                        match std::fs::remove_file(&path) {
+                            Ok(()) => return,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                            Err(_) => {}
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                });
+            }
+        }
+    }
+
     async fn reap_once(&self) {
         let ttl = self.config.detached_idle_ttl;
         let ids: Vec<String> = {
@@ -402,6 +441,7 @@ impl GatewayInner {
                 stderr_log: Some(stderr),
                 max_frames: self.config.max_replay_frames,
                 max_bytes: self.config.max_replay_bytes,
+                max_spill_bytes: self.config.max_replay_spill_bytes,
                 initialize_timeout: self.config.initialize_timeout,
                 hub_version: self.config.hub_version.clone(),
                 audience: self.config.permission_audience,
