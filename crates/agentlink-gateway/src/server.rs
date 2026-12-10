@@ -553,8 +553,8 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/runtimes", get(list_runtimes).post(create_runtime))
-        .route("/v1/runtimes/:id", delete(delete_runtime))
-        .route("/v1/runtimes/:id/stream", get(stream_ws))
+        .route("/v1/runtimes/{id}", delete(delete_runtime))
+        .route("/v1/runtimes/{id}/stream", get(stream_ws))
         .route("/v1/events", get(events_ws))
         .fallback(not_found)
         .with_state(state)
@@ -782,7 +782,7 @@ async fn run_stream(
         }
         tokio::select! {
             _ = ping.tick() => {
-                outbound.push_back(Message::Ping(Vec::new()));
+                outbound.push_back(Message::Ping(Vec::new().into()));
             }
             incoming = stream.next() => {
                 match incoming {
@@ -874,7 +874,7 @@ async fn run_events(
     loop {
         tokio::select! {
             _ = ping.tick() => {
-                if sink.send(Message::Ping(Vec::new())).await.is_err() {
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
             }
@@ -901,7 +901,7 @@ async fn run_events(
                     Ok(event) => {
                         if event.visible_to(&device) {
                             let text = serde_json::to_string(&event).unwrap_or_else(|_| "{}".into());
-                            if sink.send(Message::Text(text)).await.is_err() {
+                            if sink.send(Message::Text(text.into())).await.is_err() {
                                 break;
                             }
                         }
@@ -948,7 +948,7 @@ async fn send_frame(
 }
 
 fn text_message(body: &Value) -> Message {
-    Message::Text(body.to_string())
+    Message::Text(body.to_string().into())
 }
 
 async fn close_with(

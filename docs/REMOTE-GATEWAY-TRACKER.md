@@ -200,8 +200,9 @@ Matched to `agent-portal` `lib/local-ai/{client,parsers}.ts`:
    TLS; nothing here opens a non-loopback port.
 2. Set `OPENCODE_SERVER_PASSWORD` and `AGENTLINK_LLAMACPP_KEY_FILE` in the hub's
    service environment so the adapters authenticate.
-3. Point the Portal at the tunnel URL and hand it the owner key, or wire the
-   pairing store into the hub so paired device tokens replace the owner key.
+3. Pair the phone through the tray flow. The hub now accepts persisted paired
+   device tokens, but `pair.start` is still a tray IPC placeholder, so do not
+   treat phone pairing as end-to-end until that flow is wired and verified.
 4. Live write verification (load/unload/pull, task submission) against the real
    runtimes — deliberately not run here to avoid disturbing running inference.
 
@@ -233,13 +234,43 @@ test using synthetic fixtures.
   the same script in a tree without `target/release/agentlink-hub.exe` fails
   with `release payload is missing: agentlink-hub.exe`.
 
+## Stage 4 — paired-token hub wiring (2026-12-09)
+
+The hub now opens the pairing tables in its existing `hub.db`, merges the
+pairing routes onto the loopback v1 listener, and checks paired-device tokens
+through the remote API's scoped authenticator. Owner-key auth remains available
+for local administration. Each paired token currently receives the five
+existing remote scopes because the pairing record does not persist per-device
+scopes. Authentication reads expiry and revocation from SQLite for each
+request, so revocation takes effect on the next request.
+
+`DELETE /v1/devices/{id}` remains self-revocation. The tray's `pair.start`,
+`pair.cancel`, `pair.undo`, device rename, and administrative revoke IPC handlers
+are still placeholders, so a complete desktop-to-phone pairing flow has not
+been verified. The listener supplies the direct TCP peer to pairing rate
+limits; tunneled requests still appear as loopback until a trusted client
+address is passed through the remote ingress.
+
+Verification in this stage covers paired-token authentication, scope mapping,
+immediate rejection after revocation, oversized-token rejection, listener route
+mounting, and the existing owner-key behavior. A listener-level test redeems a
+phone code, calls the scoped Local AI API, lists the paired device, revokes its
+own token, and confirms the next scoped request is rejected. The tray pairing
+flow and external device connection remain unverified.
+
+- `cargo fmt --all -- --check` — pass.
+- `cargo check -p agentlink-hub` — pass.
+- `RUST_LOG=info cargo test -p agentlink-gateway -p agentlink-pairing -p agentlink-hub` — 137 passed, 0 failed, 1 ignored (live host).
+- `cargo clippy -p agentlink-gateway -p agentlink-pairing -p agentlink-hub --all-targets -- -D warnings` — pass.
+
 ### Deployment is intentionally disabled
 
 Nothing here is deployable until all of the following exist, so the branch must
 not be pushed to a release branch:
 
-1. Paired-device token auth and a server-side revocation route (WP-05 wiring in
-   the hub). Only the local owner key exists today.
+1. Tray pairing-code issuance, cancellation, Undo, and admin device revocation
+   are not wired to the local IPC handlers yet; only phone self-revocation is
+   available on the HTTP API.
 2. A tunnel with verified external TLS, and a device/cellular round-trip.
 3. Production code signing for the installer.
 
