@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { buildOpencodeRunArgs, resolveOpencodeCommand, runOpencode } from "./index.mjs";
+import { buildOpencodeRunArgs, resolveOpencodeCommand, runOpencode, runPowerShell } from "./index.mjs";
 
 const SERVER_PATH = fileURLToPath(new URL("./index.mjs", import.meta.url));
 
@@ -120,6 +120,13 @@ function rpc(request, env = {}) {
   assert.equal(proc.status, 0, proc.stderr);
   return JSON.parse(proc.stdout.trim());
 }
+
+test("runPowerShell caps stdout at maxOutputBytes even for a single large chunk", async () => {
+  const script = "Write-Output 'a'.PadLeft(5000, 'a')";
+  const out = await runPowerShell(script, 100);
+  assert.equal(Buffer.byteLength(out, "utf8"), 100);
+  assert.match(out, /^a+$/);
+});
 
 test("Windows tools advertise least-privilege annotations", () => {
   const listed = rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" });

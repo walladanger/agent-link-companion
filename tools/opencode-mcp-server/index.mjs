@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -117,15 +117,20 @@ function requireWindowsPolicy(enabled, label) {
   if (!enabled) throw new Error(`${label} is disabled by policy.`);
 }
 
-function runPowerShell(script, maxOutputBytes = 262_144) {
+export function runPowerShell(script, maxOutputBytes = 262_144) {
   return new Promise((resolvePromise, reject) => {
     const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
       shell: false,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    let stdout = "";
-    let stderr = "";
+    let stdout = Buffer.alloc(0);
+    let stderr = Buffer.alloc(0);
+    const capAppend = (current, chunk) => {
+      if (current.length >= maxOutputBytes) return current;
+      const joined = Buffer.concat([current, chunk]);
+      return joined.length > maxOutputBytes ? joined.subarray(0, maxOutputBytes) : joined;
+    };
     let settled = false;
     const finish = (fn, value) => {
       if (settled) return;
@@ -137,16 +142,12 @@ function runPowerShell(script, maxOutputBytes = 262_144) {
       child.kill();
       finish(reject, new Error("Windows desktop command timed out."));
     }, 30_000);
-    child.stdout.on("data", (chunk) => {
-      if (Buffer.byteLength(stdout, "utf8") < maxOutputBytes) stdout += chunk.toString();
-    });
-    child.stderr.on("data", (chunk) => {
-      if (Buffer.byteLength(stderr, "utf8") < maxOutputBytes) stderr += chunk.toString();
-    });
+    child.stdout.on("data", (chunk) => { stdout = capAppend(stdout, chunk); });
+    child.stderr.on("data", (chunk) => { stderr = capAppend(stderr, chunk); });
     child.once("error", (error) => finish(reject, error));
     child.once("close", (code) => {
-      if (code !== 0) finish(reject, new Error(stderr.trim() || `PowerShell exited ${code}.`));
-      else finish(resolvePromise, stdout.trim());
+      if (code !== 0) finish(reject, new Error(stderr.toString("utf8").trim() || `PowerShell exited ${code}.`));
+      else finish(resolvePromise, stdout.toString("utf8").trim());
     });
   });
 }
@@ -161,6 +162,25 @@ function safeAuditArgs(args) {
   return safe;
 }
 
+let auditLogAclAttempted = false;
+function restrictAuditLogAcl() {
+  // `mode: 0o600` below is a POSIX-only hint; on Windows the file inherits the
+  // directory ACL. Reset inheritance and grant only the current user so the
+  // audit log is not readable by other local accounts.
+  if (process.platform !== "win32" || auditLogAclAttempted) return;
+  auditLogAclAttempted = true;
+  const user = process.env.USERNAME;
+  if (!user) return;
+  try {
+    execFileSync("icacls", [WINDOWS_AUDIT_LOG, "/inheritance:r", "/grant:r", `${user}:(R,W)`], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+  } catch {
+    // Best effort: auditing must not make a policy-approved control action fail.
+  }
+}
+
 function auditWindowsTool(tool, status, args) {
   try {
     mkdirSync(dirname(WINDOWS_AUDIT_LOG), { recursive: true });
@@ -169,6 +189,7 @@ function auditWindowsTool(tool, status, args) {
       `${JSON.stringify({ time: new Date().toISOString(), tool, status, args: safeAuditArgs(args) })}\n`,
       { encoding: "utf8", mode: 0o600 },
     );
+    restrictAuditLogAcl();
   } catch {
     // Auditing must not make a local, policy-approved control action fail.
   }
