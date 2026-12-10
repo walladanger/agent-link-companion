@@ -312,6 +312,19 @@ impl ReplayBuffer {
     }
 }
 
+impl Drop for ReplayBuffer {
+    fn drop(&mut self) {
+        // Close the spill handle, then remove the file. Drop runs only when the
+        // last holder of the buffer goes away — the session task and every
+        // attached socket — so the spill file is deleted exactly once, after all
+        // readers have finished. This avoids both orphaned files (a delete that
+        // raced a slow socket and gave up) and a premature unlink on POSIX (which
+        // removes an open file, so a draining socket could lose spilled history).
+        self.spill = None;
+        let _ = std::fs::remove_file(&self.spill_path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ReplayBuffer;
@@ -444,5 +457,25 @@ mod tests {
         assert_eq!(frames.len(), 4);
         assert_eq!(frames.first().unwrap().seq, 197);
         assert_eq!(frames.last().unwrap().body["msg"]["n"], 199);
+    }
+
+    #[test]
+    fn dropping_the_buffer_deletes_the_spill_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drop.jsonl");
+        {
+            let mut buf = ReplayBuffer::open(path.clone(), 2, 64 * 1024 * 1024, 64 * 1024 * 1024);
+            for i in 0..5 {
+                buf.push_acp(json!({"n": i}));
+            }
+            assert!(
+                path.exists(),
+                "spill file must exist while the buffer is alive"
+            );
+        }
+        assert!(
+            !path.exists(),
+            "spill file must be deleted when the buffer drops"
+        );
     }
 }

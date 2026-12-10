@@ -409,26 +409,13 @@ impl GatewayInner {
         }
     }
 
-    /// Removes an exited runtime from the routing map and schedules deletion of
-    /// its replay spill file. No-op when the entry is already gone.
+    /// Removes an exited runtime from the routing map. Its replay spill file is
+    /// deleted by `ReplayBuffer`'s `Drop` impl once the last holder of the
+    /// buffer — the session task and every draining socket — releases it, so
+    /// the file is never orphaned and is never unlinked while a socket still
+    /// reads spilled history from it.
     async fn remove_exited(&self, runtime_id: &str) {
-        if self.runtimes.lock().await.remove(runtime_id).is_none() {
-            return;
-        }
-        let path = self
-            .config
-            .replay_dir
-            .join(format!("{runtime_id}.replay.jsonl"));
-        tokio::spawn(async move {
-            for _ in 0..6 {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => return,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-                    Err(_) => {}
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        });
+        self.runtimes.lock().await.remove(runtime_id);
     }
 
     /// Recovers from a lagged broadcast batch: any runtime whose snapshot is
@@ -764,10 +751,12 @@ async fn stream_ws(
         Ok(device) => device,
         Err(response) => return response,
     };
-    if let Some(device) = &preset {
-        if state.inner.entry(&id, Some(device)).await.is_err() {
-            return error_response(GatewayError::NotFound);
-        }
+    // 404 before the upgrade for a missing runtime regardless of how the
+    // client authenticates: header-auth also enforces ownership here, while a
+    // first-frame-auth client (no Authorization header) only learns existence,
+    // with ownership still enforced after authentication.
+    if state.inner.entry(&id, preset.as_deref()).await.is_err() {
+        return error_response(GatewayError::NotFound);
     }
     let after = query.after_seq.unwrap_or(0);
     ws.on_upgrade(move |socket| async move {
@@ -996,6 +985,13 @@ async fn run_events(
         },
     };
     let mut kicks = state.inner.events.subscribe();
+    // Bound inbound frames per connection: the events endpoint answers every
+    // `{"t":"ping"}` with a pong, so an unthrottled client could force
+    // unbounded parse/relay work. Mirrors the runtime stream limiter (F4).
+    let limiter = crate::remote::RateLimiter::new(
+        state.inner.config.ws_frame_limit,
+        state.inner.config.ws_frame_window,
+    );
     let mut ping = tokio::time::interval(state.inner.config.keepalive);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
@@ -1009,6 +1005,14 @@ async fn run_events(
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        if !limiter.check("conn") {
+                            state.inner.audit.record(json!({
+                                "kind": "events_rate_limited",
+                                "device": device
+                            }));
+                            let _ = close_with(&mut sink, 4429, "rate limited").await;
+                            break;
+                        }
                         if let Ok(ClientFrame::Ping) = serde_json::from_str::<ClientFrame>(&text) {
                             if sink.send(Message::Text(r#"{"t":"pong"}"#.into())).await.is_err() {
                                 break;

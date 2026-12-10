@@ -372,6 +372,90 @@ async fn unauthenticated_requests_are_rejected_except_health() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_runtime_is_404_before_upgrade_without_auth_header() {
+    let hub = boot().await;
+    // A first-frame-auth client probing a missing runtime must get a 404
+    // before the upgrade, not a 101 followed by a 4404 close.
+    let url = format!(
+        "ws://{}/v1/runtimes/rt_missing/stream",
+        hub.gateway.local_addr()
+    );
+    let request = url.into_client_request().unwrap();
+    assert!(
+        connect_async(request).await.is_err(),
+        "attach to a missing runtime must fail pre-upgrade even without an Authorization header"
+    );
+    hub.gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_endpoint_rate_limits_ping_floods() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.keep();
+    let root = dir.join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let fake = FakeAcpAgent::new();
+    let agents: Arc<dyn AgentFactory> = Arc::new(fake.clone());
+    let mut config = GatewayConfig::new(agents, Arc::new(MapAuthenticator::single(TOKEN, DEVICE)));
+    config.local_addr = "127.0.0.1:0".parse().unwrap();
+    config.remote_addr = "127.0.0.1:0".parse().unwrap();
+    config.lan_addr = Some("127.0.0.2:0".parse().unwrap());
+    config.log_dir = dir.join("logs");
+    config.replay_dir = dir.join("replay");
+    config.detached_idle_ttl = Duration::from_secs(3600);
+    config.keepalive = Duration::from_secs(3600);
+    config.auth_timeout = Duration::from_millis(400);
+    config.allowed_roots = Some(vec![root.clone()]);
+    // Tight per-connection frame budget so a handful of pings trips the limiter.
+    config.ws_frame_limit = 5;
+    config.ws_frame_window = Duration::from_secs(3600);
+    let gateway = Gateway::start(config).await.expect("gateway starts");
+
+    let url = format!("ws://{}/v1/events", gateway.local_addr());
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {TOKEN}").parse().unwrap());
+    let (socket, _) = connect_async(request).await.expect("websocket");
+    let (mut sink, mut stream) = socket.split();
+
+    // The limiter allows exactly `ws_frame_limit` text frames; the next one
+    // must close the connection with 4429.
+    for _ in 0..5 {
+        sink.send(Message::Text(r#"{"t":"ping"}"#.into()))
+            .await
+            .unwrap();
+    }
+    sink.send(Message::Text(r#"{"t":"ping"}"#.into()))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let msg = tokio::time::timeout(remaining, stream.next())
+            .await
+            .expect("timed out waiting for the rate-limit close")
+            .expect("socket closed before a close frame")
+            .expect("websocket error");
+        match msg {
+            Message::Close(Some(frame)) => {
+                assert_eq!(
+                    u16::from(frame.code),
+                    4429,
+                    "rate limited close code expected"
+                );
+                break;
+            }
+            Message::Close(None) => panic!("close without a code"),
+            Message::Text(_) | Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => continue,
+            Message::Frame(_) => continue,
+        }
+    }
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn first_frame_auth_and_binary_frames() {
     let hub = boot().await;
     let created = create_runtime(&hub).await;
