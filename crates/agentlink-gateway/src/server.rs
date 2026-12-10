@@ -523,7 +523,12 @@ impl GatewayInner {
 
     async fn fresh_id(&self) -> String {
         loop {
-            let id = format!("rt_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            // Full 128-bit UUID: replay spill files are keyed by runtime id and
+            // deleted by `ReplayBuffer::drop`, so ids must never be reused even
+            // after an exited runtime has left the live map (a draining socket
+            // may still hold its buffer). The 8-hex prefix once let a collision
+            // make an old buffer delete a new runtime's spill file.
+            let id = format!("rt_{}", uuid::Uuid::new_v4().simple());
             if !self.runtimes.lock().await.contains_key(&id) {
                 return id;
             }

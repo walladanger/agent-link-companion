@@ -754,7 +754,7 @@ async fn exited_runtime_leaves_the_routing_map_and_its_replay_file() {
         "attach to an exited runtime must fail"
     );
 
-    // The replay spill file is deleted (the cleanup task retries briefly).
+    // The replay spill file is deleted when the last buffer holder drops.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while replay_file.exists() {
         assert!(

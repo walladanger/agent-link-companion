@@ -77,13 +77,16 @@ grew without bound across a long session — a leak driven by churn rather than
 by a bug.
 
 Fix: an exit watcher task subscribes to the gateway event bus; on every
-`RuntimeState::Exited` frame it removes the id from `runtimes` and schedules
-deletion of `<replay_dir>/<id>.replay.jsonl` with brief retries (a draining
-socket may hold the file handle open briefly on Windows). Live sockets keep
-their own entry clones, so they still drain the exit frame; new attaches get a
-404 before the WebSocket upgrade. Exited runtimes are deliberately *not*
-listable: replay across an exit is not supported (runtimes do not survive hub
-restarts either), so keeping them routable only leaked memory and file space.
+`RuntimeState::Exited` frame it removes the id from `runtimes`. The replay
+spill file `<replay_dir>/<id>.replay.jsonl` is deleted by `ReplayBuffer`'s
+`Drop` impl once the last holder of the buffer — the session task and every
+draining socket — releases it, so the file is never orphaned by a racing
+delete and is never unlinked while a socket still reads spilled history. Live
+sockets keep their own entry clones, so they still drain the exit frame; new
+attaches get a 404 before the WebSocket upgrade. Exited runtimes are
+deliberately *not* listable: replay across an exit is not supported (runtimes
+do not survive hub restarts either), so keeping them routable only leaked
+memory and file space.
 
 Regression test:
 `exited_runtime_leaves_the_routing_map_and_its_replay_file` forces the buffer
@@ -138,7 +141,9 @@ limit the connection is closed with code 4429 and an audit entry
 (`ws_rate_limited`) is recorded. Limits are configurable via
 `GatewayConfig::ws_frame_limit` / `ws_frame_window` (default 500 frames per
 second). Binary frames stay ignored by design; protocol pings from the server
-do not count.
+do not count. The `/v1/events` stream got the same per-connection limiter (its
+ping/pong echo had no bound at all); on overflow it closes 4429 and records
+`events_rate_limited`.
 
 Regression test:
 `inbound_phone_frames_are_rate_limited_per_connection` boots with a limit of
@@ -168,8 +173,9 @@ Fix, three parts:
    prefix exceeds the cap (not only at 64 records), from both `ack` and
    `spill_overflow`. The physical file therefore stays bounded at roughly
    twice the cap plus one frame, even for a phone that never acknowledges.
-3. **File deletion on exit.** The F2 exit watcher deletes the replay file once
-   the runtime is gone (with brief retries for Windows handle release).
+3. **File deletion on exit.** `ReplayBuffer` deletes its spill file in `Drop`,
+   once the last buffer holder (session task and draining sockets) releases it;
+   see F2.
 
 Regression tests: `spill_file_stays_under_the_byte_cap_and_drops_oldest_first`
 (sustained pushes without acks keep the file under ~2× cap, newest frames
