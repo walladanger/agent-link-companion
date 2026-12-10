@@ -393,29 +393,59 @@ impl GatewayInner {
                     state: crate::protocol_shim::RuntimeState::Exited,
                     ..
                 }) => {
-                    self.runtimes.lock().await.remove(&runtime_id);
-                    let path = self
-                        .config
-                        .replay_dir
-                        .join(format!("{runtime_id}.replay.jsonl"));
-                    tokio::spawn(async move {
-                        for _ in 0..6 {
-                            match std::fs::remove_file(&path) {
-                                Ok(()) => return,
-                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-                                Err(_) => {}
-                            }
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                    });
+                    self.remove_exited(&runtime_id).await;
                 }
                 Ok(_) => {}
                 // A lagging subscriber must not end the loop permanently: F2 map
                 // removal and F5 file deletion would silently stop for the life of
-                // the hub. Skip the missed batch and keep draining.
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                // the hub. The missed batch may itself contain an Exited event, so
+                // reconcile the routing map from each entry's snapshot before
+                // continuing to future events.
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.reconcile_exited().await;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
+        }
+    }
+
+    /// Removes an exited runtime from the routing map and schedules deletion of
+    /// its replay spill file. No-op when the entry is already gone.
+    async fn remove_exited(&self, runtime_id: &str) {
+        if self.runtimes.lock().await.remove(runtime_id).is_none() {
+            return;
+        }
+        let path = self
+            .config
+            .replay_dir
+            .join(format!("{runtime_id}.replay.jsonl"));
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => return,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(_) => {}
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    /// Recovers from a lagged broadcast batch: any runtime whose snapshot is
+    /// already Exited left the routing map and spill file behind if its exit
+    /// frame was among the dropped events.
+    async fn reconcile_exited(&self) {
+        let exited: Vec<String> = {
+            let map = self.runtimes.lock().await;
+            map.iter()
+                .filter(|(_, entry)| {
+                    entry.snapshot.borrow().info.state == crate::protocol_shim::RuntimeState::Exited
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in exited {
+            self.remove_exited(&id).await;
         }
     }
 
@@ -1137,4 +1167,65 @@ fn rfc3339(time: SystemTime) -> String {
     OffsetDateTime::from(time)
         .format(&Rfc3339)
         .unwrap_or_else(|_| "unknown".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::MapAuthenticator;
+    use crate::fake::FakeAcpAgent;
+
+    /// F2/F5 regression: when the exit watcher lags and an Exited frame is in
+    /// the dropped batch, the routing map must be reconciled from the entry
+    /// snapshots — the exited runtime leaves the map and its spill file is
+    /// deleted — instead of lingering forever.
+    #[tokio::test]
+    async fn lagged_exit_is_reconciled_from_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let replay_dir = dir.path().join("replay");
+        std::fs::create_dir_all(&replay_dir).unwrap();
+        let log_dir = dir.path().join("logs");
+
+        let agents: Arc<dyn AgentFactory> = Arc::new(FakeAcpAgent::new());
+        let auth: Arc<dyn Authenticator> = Arc::new(MapAuthenticator::single("tok", "dev"));
+        let mut config = GatewayConfig::new(agents, auth);
+        config.replay_dir = replay_dir.clone();
+        config.log_dir = log_dir.clone();
+
+        let id = "lagged-exit".to_string();
+        let spill = replay_dir.join(format!("{id}.replay.jsonl"));
+        std::fs::write(&spill, b"{\"t\":\"state\"}\n").unwrap();
+
+        let (events, _) = broadcast::channel(256);
+        let (shutdown, _) = watch::channel(false);
+        let entry = crate::runtime::RuntimeEntry::exited_for_test(&id, &replay_dir);
+        let inner = Arc::new(GatewayInner {
+            config,
+            runtimes: Mutex::new(HashMap::from([(id.clone(), entry)])),
+            events,
+            pause: std::sync::Mutex::new(PauseState {
+                paused: false,
+                paused_until: None,
+                generation: 0,
+            }),
+            shutdown,
+            audit: AuditLog::new(&log_dir),
+            revoked: Mutex::new(HashSet::new()),
+        });
+
+        inner.reconcile_exited().await;
+
+        assert!(
+            inner.runtimes.lock().await.is_empty(),
+            "exited runtime must leave the routing map"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while spill.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "spill file was not deleted"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }

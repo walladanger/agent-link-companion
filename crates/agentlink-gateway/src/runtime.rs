@@ -94,6 +94,43 @@ impl RuntimeEntry {
     }
 }
 
+#[cfg(test)]
+impl RuntimeEntry {
+    /// Test-only entry with an already-exited snapshot and an opened spill
+    /// path, for exercising the exit watcher's lag reconciliation.
+    pub(crate) fn exited_for_test(id: &str, replay_dir: &std::path::Path) -> Self {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(128);
+        let (frame_tx, _frame_rx) = broadcast::channel(1024);
+        let buffer = Arc::new(Mutex::new(ReplayBuffer::open(
+            replay_dir.join(format!("{id}.replay.jsonl")),
+            2,
+            1000,
+            1000,
+        )));
+        let (_snap_tx, snap_rx) = watch::channel(RuntimeSnapshot {
+            info: RuntimeInfo {
+                id: id.to_string(),
+                agent_id: "fake".into(),
+                cwd: ".".into(),
+                mode: "acp".into(),
+                state: RuntimeState::Exited,
+                owner_device: "dev".into(),
+                last_seq: 0,
+                load_session: false,
+                pending_permissions: Vec::new(),
+            },
+            idle_since: None,
+        });
+        Self {
+            cmds: cmd_tx,
+            frames: frame_tx,
+            buffer,
+            snapshot: snap_rx,
+            attach_gen: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CreateBody {
