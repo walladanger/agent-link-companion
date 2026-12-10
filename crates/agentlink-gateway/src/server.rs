@@ -1228,4 +1228,82 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+
+    /// F2/F5 regression (dispatch wiring): a real `RecvError::Lagged` in the
+    /// exit watcher must trigger `reconcile_exited` and keep draining, not end
+    /// the loop. The helper test above exercises the reconcile body directly;
+    /// this one pins the `Err(Lagged) => reconcile_exited()` arm in
+    /// `watch_exits` by overflowing a capacity-1 broadcast channel.
+    #[tokio::test]
+    async fn watch_exits_reconciles_after_a_lagged_broadcast() {
+        let dir = tempfile::tempdir().unwrap();
+        let replay_dir = dir.path().join("replay");
+        std::fs::create_dir_all(&replay_dir).unwrap();
+        let log_dir = dir.path().join("logs");
+
+        let agents: Arc<dyn AgentFactory> = Arc::new(FakeAcpAgent::new());
+        let auth: Arc<dyn Authenticator> = Arc::new(MapAuthenticator::single("tok", "dev"));
+        let mut config = GatewayConfig::new(agents, auth);
+        config.replay_dir = replay_dir.clone();
+        config.log_dir = log_dir.clone();
+
+        let id = "lagged-exit".to_string();
+        let spill = replay_dir.join(format!("{id}.replay.jsonl"));
+        std::fs::write(&spill, b"{\"t\":\"state\"}\n").unwrap();
+
+        // Capacity 1: the watcher lags as soon as more than one event is sent
+        // while it is suspended, so the Lagged arm is hit deterministically.
+        let (events, _) = broadcast::channel(1);
+        let (shutdown, _) = watch::channel(false);
+        let entry = crate::runtime::RuntimeEntry::exited_for_test(&id, &replay_dir);
+        let inner = Arc::new(GatewayInner {
+            config,
+            runtimes: Mutex::new(HashMap::from([(id.clone(), entry)])),
+            events,
+            pause: std::sync::Mutex::new(PauseState {
+                paused: false,
+                paused_until: None,
+                generation: 0,
+            }),
+            shutdown,
+            audit: AuditLog::new(&log_dir),
+            revoked: Mutex::new(HashSet::new()),
+        });
+
+        let watcher = tokio::spawn(inner.clone().watch_exits());
+
+        // Wait until the watcher has subscribed, then overflow the channel
+        // synchronously. This test runs on a current-thread runtime, so the
+        // watcher cannot run between these sends: the next `recv` returns
+        // `Lagged` instead of consuming a frame.
+        while inner.events.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        for i in 0..3 {
+            let _ = inner.events.send(GatewayEvent::RuntimeState {
+                runtime_id: format!("noise-{i}"),
+                state: crate::protocol_shim::RuntimeState::Ready,
+                last_seq: 0,
+                owner_device: "dev".into(),
+            });
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !inner.runtimes.lock().await.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "lagged watcher did not reconcile the exited runtime"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while spill.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "spill file was not deleted"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        watcher.abort();
+    }
 }
