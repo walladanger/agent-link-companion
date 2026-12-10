@@ -380,10 +380,10 @@ impl GatewayInner {
     }
 
     /// Removes a runtime from the routing map once its exit frame has been
-    /// broadcast, and schedules deletion of its replay spill file. Live
-    /// sockets keep their own entry clones, so they still drain the exit
-    /// frame; new attaches get 404 (F2). The file is deleted with retries
-    /// because a draining socket may hold the handle open briefly on Windows.
+    /// broadcast. The replay spill file is deleted by `ReplayBuffer`'s `Drop`
+    /// once the last holder of the buffer (the session task and every draining
+    /// socket) releases it. Live sockets keep their own entry clones, so they
+    /// still drain the exit frame; new attaches get 404 (F2).
     async fn watch_exits(self: Arc<Self>) {
         let mut events = self.events.subscribe();
         loop {
@@ -871,12 +871,22 @@ async fn run_stream(
     let mut kicks = state.inner.events.subscribe();
     let historical = entry.buffer.lock().await.after(after_seq);
     let mut last = after_seq;
+    let mut saw_exit = false;
     for frame in historical {
+        saw_exit |= is_exit_frame(&frame);
         if send_frame(&mut sink, &frame).await.is_err() {
             let _ = entry.cmds.send(runtime::Cmd::Detach(gen)).await;
             return Err("send failed".into());
         }
         last = frame.seq;
+    }
+    if saw_exit {
+        // The exit frame is terminal: nothing else will arrive. Close cleanly
+        // so the client ends the stream and the replay buffer (and its spill
+        // file) is released instead of being held open by an idle socket.
+        let _ = close_with(&mut sink, 1000, "").await;
+        let _ = entry.cmds.send(runtime::Cmd::Detach(gen)).await;
+        return Ok(());
     }
     // F4: bound inbound phone frames per connection. Every text frame counts
     // (including malformed ones), so a flood cannot spin the parse/relay loop.
@@ -940,12 +950,14 @@ async fn run_stream(
                 match live_msg {
                     Ok(frame) => {
                         if frame.seq > last {
+                            saw_exit |= is_exit_frame(&frame);
                             outbound.push_back(text_message(&frame.body));
                             last = frame.seq;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         for frame in entry.buffer.lock().await.after(last) {
+                            saw_exit |= is_exit_frame(&frame);
                             outbound.push_back(text_message(&frame.body));
                             last = frame.seq;
                         }
@@ -967,6 +979,12 @@ async fn run_stream(
                 let _ = entry.cmds.send(runtime::Cmd::Detach(gen)).await;
                 return Err("send failed".into());
             }
+        }
+        if saw_exit {
+            // Flush the terminal exit frame, then close so the client ends the
+            // stream and the replay buffer (and its spill file) is released.
+            let _ = close_with(&mut sink, 1000, "").await;
+            break;
         }
     }
     let _ = entry.cmds.send(runtime::Cmd::Detach(gen)).await;
@@ -1086,6 +1104,10 @@ async fn send_frame(
 
 fn text_message(body: &Value) -> Message {
     Message::Text(body.to_string())
+}
+
+fn is_exit_frame(frame: &SequencedFrame) -> bool {
+    frame.body.get("t").and_then(|t| t.as_str()) == Some("exit")
 }
 
 async fn close_with(

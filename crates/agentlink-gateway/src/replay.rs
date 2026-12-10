@@ -320,8 +320,20 @@ impl Drop for ReplayBuffer {
         // readers have finished. This avoids both orphaned files (a delete that
         // raced a slow socket and gave up) and a premature unlink on POSIX (which
         // removes an open file, so a draining socket could lose spilled history).
+        //
+        // The handle is closed first, so removal is deterministic; no retry loop
+        // is needed (Drop cannot await, and the per-runtime path is unique). A
+        // non-NotFound failure is logged rather than silently discarded.
         self.spill = None;
-        let _ = std::fs::remove_file(&self.spill_path);
+        if let Err(err) = std::fs::remove_file(&self.spill_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    error = %err,
+                    path = %self.spill_path.display(),
+                    "failed to remove replay spill file"
+                );
+            }
+        }
     }
 }
 

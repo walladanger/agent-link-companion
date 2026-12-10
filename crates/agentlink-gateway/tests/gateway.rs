@@ -766,6 +766,84 @@ async fn exited_runtime_leaves_the_routing_map_and_its_replay_file() {
     hub.gateway.shutdown().await;
 }
 
+/// A socket that stays connected through an exit must be closed by the server
+/// after the terminal exit frame, so the replay buffer (and its spill file) is
+/// released rather than held open indefinitely by an idle socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attached_socket_closes_after_exit_and_spill_file_is_deleted() {
+    let hub = boot_with(
+        Duration::from_secs(3600),
+        2,
+        agentlink_gateway::PermissionAudience::Both,
+    )
+    .await;
+    let created = create_runtime(&hub).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    hub.fake.set_mode(PromptMode::Complete {
+        chunks: vec!["one".into(), "two".into()],
+    });
+    let mut phone = connect_stream(hub.gateway.local_addr(), &id, Some(0), Some(TOKEN)).await;
+    send_json(
+        &mut phone,
+        &json!({"t":"acp","msg":{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"sess_fake","prompt":[]}}}),
+    )
+    .await;
+    let _ = frames_until(&mut phone, |frame| stop_reason(frame) == Some("end_turn")).await;
+
+    let replay_file = hub.replay_dir.join(format!("{id}.replay.jsonl"));
+    assert!(replay_file.exists(), "the buffer must have spilled to disk");
+
+    // Stop the runtime while the phone stays connected: the server must flush
+    // the exit frame and then close the socket with 1000, not keep it open.
+    let (status, _) = http(
+        hub.gateway.local_addr(),
+        "DELETE",
+        &format!("/v1/runtimes/{id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_exit = false;
+    let close_code = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let msg = tokio::time::timeout(remaining, phone.stream.next())
+            .await
+            .expect("timed out waiting for the exit frame and close")
+            .expect("socket closed before the exit frame")
+            .expect("websocket error");
+        match msg {
+            Message::Text(text) => {
+                if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                    if value.get("t").and_then(|t| t.as_str()) == Some("exit") {
+                        saw_exit = true;
+                    }
+                }
+            }
+            Message::Close(frame) => {
+                assert!(saw_exit, "the exit frame must precede the close");
+                break frame.map(|frame| u16::from(frame.code)).unwrap_or(1005);
+            }
+            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => continue,
+            Message::Frame(_) => continue,
+        }
+    };
+    assert_eq!(close_code, 1000, "server must close normally after exit");
+
+    // The socket's buffer Arc is released on close, so the spill file is deleted.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while replay_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "replay file was not deleted after the socket closed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    hub.gateway.shutdown().await;
+}
+
 /// A create request must fail with 502 when the session task does not
 /// publish its first state within `ready_timeout`, instead of returning an
 /// unready runtime id (F3). The failed create leaves no routable runtime.
