@@ -595,6 +595,40 @@ async fn detached_busy_runtime_is_not_reaped_and_idle_one_is() {
     hub.gateway.shutdown().await;
 }
 
+/// Closing the newest socket must not detach or reap the runtime while an
+/// older socket remains live: the older socket still holds the runtime
+/// attached, so it must stay `Ready` until that socket closes too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_newest_socket_keeps_runtime_ready_while_older_socket_is_live() {
+    let hub = boot_with(
+        Duration::from_millis(250),
+        10_000,
+        agentlink_gateway::PermissionAudience::Both,
+    )
+    .await;
+    let created = create_runtime(&hub).await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let first = connect_stream(hub.gateway.local_addr(), &id, Some(0), Some(TOKEN)).await;
+    let second = connect_stream(hub.gateway.local_addr(), &id, Some(0), Some(TOKEN)).await;
+    wait_state(&hub.gateway, &id, RuntimeState::Ready).await;
+
+    // Closing the newest socket must leave the older one attached.
+    drop(second);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        hub.gateway.runtime(&id).await.unwrap().state,
+        RuntimeState::Ready,
+        "the older socket kept the runtime attached"
+    );
+
+    // Closing the older socket returns it to idle, and the reaper collects it.
+    drop(first);
+    wait_state(&hub.gateway, &id, RuntimeState::Idle).await;
+    wait_state(&hub.gateway, &id, RuntimeState::Exited).await;
+    hub.gateway.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn permission_while_detached_is_answerable_from_the_tray() {
     let hub = boot_with(

@@ -1,6 +1,6 @@
 //! One ACP runtime: handshake, phone relay, replay, permissions, and reaping.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -322,8 +322,7 @@ fn launch(launch: Launch) -> StartedRuntime {
             snap_tx,
             events: launch.events,
             audit: launch.audit,
-            attached_gen: 0,
-            attached: false,
+            clients: HashSet::new(),
             activity: Activity::Idle,
             state: RuntimeState::Idle,
             emitted: None,
@@ -374,8 +373,10 @@ struct Session {
     snap_tx: watch::Sender<RuntimeSnapshot>,
     events: broadcast::Sender<GatewayEvent>,
     audit: AuditLog,
-    attached_gen: u64,
-    attached: bool,
+    /// Live sockets, keyed by attach generation. This is the single source of
+    /// truth for attachment: a generation is removed when its socket ends, and
+    /// the runtime is attached exactly while the set is non-empty.
+    clients: HashSet<u64>,
     activity: Activity,
     state: RuntimeState,
     emitted: Option<RuntimeState>,
@@ -425,15 +426,13 @@ impl Session {
     async fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Attach(gen) => {
-                self.attached_gen = gen;
-                self.attached = true;
+                self.clients.insert(gen);
                 self.publish().await;
             }
             Cmd::Detach(gen) => {
-                if self.attached_gen == gen {
-                    self.attached = false;
-                    self.publish().await;
-                }
+                // Removing only this generation leaves every other live socket attached.
+                self.clients.remove(&gen);
+                self.publish().await;
             }
             Cmd::Client(msg) => self.on_client(msg).await,
             Cmd::Ack(seq) => {
@@ -772,6 +771,7 @@ impl Session {
         }
         self.exited = true;
         self.activity = Activity::Idle;
+        self.clients.clear();
         self.pending.clear();
         self.prompt_id = None;
         let code = if let Some(agent) = self.agent.take() {
@@ -787,7 +787,7 @@ impl Session {
         if self.exited {
             return RuntimeState::Exited;
         }
-        if !self.attached {
+        if self.clients.is_empty() {
             return match self.activity {
                 Activity::Idle => RuntimeState::Idle,
                 Activity::InTurn | Activity::AwaitingPermission => RuntimeState::Detached,
