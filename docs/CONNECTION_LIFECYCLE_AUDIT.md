@@ -13,11 +13,11 @@ cause. "Fixed" means the fix is in this tree and the named test passes.
 | # | Finding | Severity | State |
 | --- | --- | --- | --- |
 | F1 | A newer socket closing first can mark a runtime detached/idle under a live older client | High | Fixed, regression test added |
-| F2 | Reaped runtimes are never removed from the routing map | Medium | Open |
-| F3 | `create_runtime` reports success before the agent is ready | Medium | Open |
-| F4 | Phone frames are accepted with no per-connection rate limit | Medium | Open |
-| F5 | Replay buffer spills to disk with no bound on total size | Low | Open |
-| F6 | `session/new` silently reuses one session id per agent | Low | Open |
+| F2 | Reaped runtimes are never removed from the routing map | Medium | Fixed, regression test added |
+| F3 | `create_runtime` reports success before the agent is ready | Medium | Fixed, regression test added |
+| F4 | Phone frames are accepted with no per-connection rate limit | Medium | Fixed, regression test added |
+| F5 | Replay buffer spills to disk with no bound on total size | Low | Fixed, unit + integration tests added |
+| F6 | `session/new` silently reuses one session id per agent | Low | Documented design decision (no code change) |
 | F7 | Supervisor redaction test flaked under parallel load (shared scratch dir, see F8) | Low | Fixed, read made defensive |
 | F8 | Supervisor tests could share one scratch dir and delete it out from under a sibling test | Low (test harness) | Fixed, dirs unique per call |
 
@@ -67,23 +67,35 @@ integration (the renamed regression test included), and 33 remote_gateway
 tests all pass; 1 pre-existing ignored `live_host` test; 0 doc-tests. The
 renamed regression test also passed in a standalone focused run.
 
-## F2. Reaped runtimes stay in the routing map (open)
+## F2. Reaped runtimes stay in the routing map (fixed)
 
 `reap_once` sends `Cmd::Reap`, the session exits, but nothing removes the entry
-from `GatewayInner.runtimes`. `GET /v1/runtimes` keeps listing exited
-runtimes for the life of the hub, and `entry()` still resolves them, so a
-client can attach to a dead runtime and get a close frame instead of 404.
+from `GatewayInner.runtimes`. `GET /v1/runtimes` kept listing exited
+runtimes for the life of the hub, and `entry()` still resolved them, so a
+client could attach to a dead runtime. This also meant the hub's runtime count
+grew without bound across a long session — a leak driven by churn rather than
+by a bug.
 
-This also means the hub's runtime count grows without bound across a long
-session — a leak driven by churn rather than by a bug.
+Fix: an exit watcher task subscribes to the gateway event bus; on every
+`RuntimeState::Exited` frame it removes the id from `runtimes` and schedules
+deletion of `<replay_dir>/<id>.replay.jsonl` with brief retries (a draining
+socket may hold the file handle open briefly on Windows). Live sockets keep
+their own entry clones, so they still drain the exit frame; new attaches get a
+404 before the WebSocket upgrade. Exited runtimes are deliberately *not*
+listable: replay across an exit is not supported (runtimes do not survive hub
+restarts either), so keeping them routable only leaked memory and file space.
 
-Fix direction: on the exit path, remove the id from the map once the exit frame
-has been broadcast, and keep the replay file on disk so `afterSeq` still works
-for a late reconnect within the TTL. Decide explicitly whether an exited
-runtime should stay listable; the current behaviour is neither "gone" nor
-"documented".
+Regression test:
+`exited_runtime_leaves_the_routing_map_and_its_replay_file` forces the buffer
+to spill, stops the runtime via `DELETE /v1/runtimes/:id`, then asserts the id
+is gone from `GET /v1/runtimes`, a new attach is rejected with 404, and the
+spill file disappears from disk.
 
-## F3. `create_runtime` returns before the agent is ready (open)
+Note: the test harness `wait_state` now treats "entry absent" as proof of exit,
+which also strengthens every existing reaper test (they now verify removal,
+not just state).
+
+## F3. `create_runtime` returns before the agent is ready (fixed)
 
 ```rust
 self.runtimes.lock().await.insert(id, started.entry.clone());
@@ -91,50 +103,96 @@ let _ = tokio::time::timeout(Duration::from_secs(2), started.ready).await;
 Ok(started.entry.info())
 ```
 
-The result of the readiness wait is discarded. If initialize times out or the
-agent exits during handshake, the caller still gets 201 with a runtime id, and
-the failure surfaces later as a close frame on the stream. The client cannot
-distinguish "starting" from "dead".
+A readiness gate already existed — `started.ready` resolves when the session
+task publishes its first state frame — but its result was discarded with
+`let _ =`. (An initialize failure during handshake is a separate, earlier path
+that already errored; this finding is about the window between "spawned" and
+"session loop running".) If that gate timed out, or the session task died
+before publishing, the caller still got 201 with a runtime id that could never
+emit frames, and the failure surfaced later as a close frame on the stream.
 
-Fix direction: propagate the timeout as an error, or return the state honestly
-(`starting` / `exited`) and let the client retry. Do not silently swallow it.
+Fix: the wait now matches on its result. On timeout (or sender drop) the
+gateway stops the runtime (`Cmd::Stop`, which also drives the F2 exit watcher)
+and returns `GatewayError::Agent` → HTTP 502, so the client can distinguish a
+failed create from a live one and retry. The gate is configurable via
+`GatewayConfig::ready_timeout` (default 2 s). A documented test seam,
+`session_start_delay` (zero in production), lets tests outlast the gate.
 
-## F4. No per-connection rate limit on phone frames (open)
+Regression test:
+`create_runtime_fails_when_the_session_task_does_not_start` sets a 50 ms ready
+timeout against a 500 ms session start delay, asserts `POST /v1/runtimes`
+returns 502, and polls until the runtime list is empty — no leaked entry.
+
+## F4. No per-connection rate limit on phone frames (fixed)
 
 The remote v1 API has a per-device limiter (`RateLimiter`, 429 + `Retry-After`),
-but the WS stream accepts `{"t":"acp"}` frames as fast as the socket delivers
+but the WS stream accepted `{"t":"acp"}` frames as fast as the socket delivered
 them. Every frame is sequenced, buffered, optionally spilled to disk, and
-audited, so a single misbehaving client can grow the replay file without bound
-and slow the hub for every other device.
+audited, so a single misbehaving client could grow the replay file without
+bound (now capped by F5) and slow the hub for every other device.
 
-The keepalive ping is answered, binary frames are ignored, and auth is checked
-once at connect — none of which bounds the frame rate.
+Fix: each `run_stream` owns one per-connection `RateLimiter` (the existing
+remote-crate type, fixed key). Every inbound *text* frame counts — including
+malformed ones, so a garbage flood cannot spin the parse loop either. Over the
+limit the connection is closed with code 4429 and an audit entry
+(`ws_rate_limited`) is recorded. Limits are configurable via
+`GatewayConfig::ws_frame_limit` / `ws_frame_window` (default 500 frames per
+second). Binary frames stay ignored by design; protocol pings from the server
+do not count.
 
-Fix direction: a per-connection token bucket on inbound frames, closing with
-4429 when exceeded. Reuse the existing `RateLimiter` rather than adding a new
-mechanism.
+Regression test:
+`inbound_phone_frames_are_rate_limited_per_connection` boots with a limit of
+3 frames/second, sends one frame over the limit (spaced so each is consumed —
+on Windows an unread burst would RST the socket and swallow the close frame),
+asserts the 4429 close code, and checks the audit log for `ws_rate_limited`.
 
-## F5. Replay spill is unbounded on disk (open)
+## F5. Replay spill is unbounded on disk (fixed)
 
 `ReplayBuffer` caps frames in memory (`max_frames`, `max_bytes`) and spills the
 overflow to `<replay_dir>/<id>.replay.jsonl`. `ack` trims the in-memory deque
 and advances `spill_start`, and `maybe_compact` rewrites the file once at least
-64 records are consumed — but nothing ever deletes the spill file, and a
-reaped runtime's file is left behind (see F2).
+64 records are consumed — but nothing bounded the *live* spill window, nothing
+deleted the file when a runtime exited (see F2), and dropped records sat as a
+dead prefix until 64 had accumulated.
 
-Combined with F4, disk growth is unbounded. Fix direction: delete the replay
-file when a runtime is reaped, and cap total spill bytes per runtime.
+Fix, three parts:
 
-## F6. One session id per agent (open)
+1. **Live-window cap.** `ReplayBuffer::open` takes `max_spill_bytes`
+   (`GatewayConfig::max_replay_spill_bytes`, default 64 MiB per runtime).
+   Before each spill write the buffer drops the oldest live records until the
+   new frame fits; a single frame larger than the whole cap stays in memory,
+   which is itself bounded by `max_frames`/`max_bytes`. Acknowledged and
+   dropped bytes are tracked separately (`spill_bytes`, `dead_bytes`) so the
+   accounting stays honest.
+2. **Dead-prefix compaction.** `maybe_compact` now also runs when the dead
+   prefix exceeds the cap (not only at 64 records), from both `ack` and
+   `spill_overflow`. The physical file therefore stays bounded at roughly
+   twice the cap plus one frame, even for a phone that never acknowledges.
+3. **File deletion on exit.** The F2 exit watcher deletes the replay file once
+   the runtime is gone (with brief retries for Windows handle release).
+
+Regression tests: `spill_file_stays_under_the_byte_cap_and_drops_oldest_first`
+(sustained pushes without acks keep the file under ~2× cap, newest frames
+survive, oldest are dropped) and `ack_keeps_the_spill_byte_accounting_honest`.
+The F2 integration test additionally proves the file is deleted on exit.
+
+## F6. One session id per agent (documented design decision)
 
 `FakeAcpAgent` always answers `session/new` with `sess_fake`, and the gateway
-relays whatever the agent returns. Real agents will return distinct ids, but
-the gateway has no notion of a session registry: it routes by runtime id only
-and trusts the agent to disambiguate `sessionId`. That is fine for one session
-per runtime and wrong for the multi-session case the ACP spec allows.
+relays whatever the agent returns. The gateway has no notion of a session
+registry: it routes by runtime id only and passes `sessionId` through to and
+from the agent untouched.
 
-Fix direction: decide whether the gateway should key sessions at all, and record
-the decision. Silent passthrough is acceptable only if documented.
+Decision (recorded here, no code change): **the gateway stays
+session-registry-free.** A runtime is one agent process with one stdio pipe;
+multi-session disambiguation over that pipe is the agent's responsibility
+under ACP, and a hub-side registry would have to mirror state the agent alone
+owns (which sessions exist, which are resumable) — a second source of truth
+that can only drift. The phone already sees every `session/new` response and
+every frame's `sessionId`, so nothing is hidden from it. `FakeAcpAgent`'s fixed
+`sess_fake` reflects single-session testing; when a real multi-session agent
+lands, the conformance test should assert distinct ids rather than the gateway
+gaining a registry.
 
 ## F7. The supervisor redaction test flaked under parallel load (fixed)
 
@@ -186,8 +244,10 @@ runs).
 ## Reproducing
 
 ```
-cargo test -p agentlink-gateway          # 15 integration tests, F1 regression included
+cargo test -p agentlink-gateway          # 65 unit + 18 integration tests (F1–F5 regressions)
 cargo test --workspace                   # full suite, green
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
 `live_host.rs` is `#[ignore]`d and needs the real GPU host services.

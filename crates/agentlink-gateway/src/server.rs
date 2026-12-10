@@ -64,6 +64,18 @@ pub struct GatewayConfig {
     /// Total spill-file bytes a runtime may hold on disk before the oldest
     /// spilled records are dropped (F5).
     pub max_replay_spill_bytes: usize,
+    /// How long `POST /v1/runtimes` waits for the session task to publish its
+    /// first state before failing with 502 instead of returning an unready
+    /// runtime (F3).
+    pub ready_timeout: Duration,
+    /// Maximum inbound phone text frames per connection per window (F4);
+    /// a connection over the limit is closed with code 4429.
+    pub ws_frame_limit: u32,
+    /// Window for [`GatewayConfig::ws_frame_limit`].
+    pub ws_frame_window: Duration,
+    /// Test seam forwarded to [`crate::runtime::OpenParams`]; zero in
+    /// production.
+    pub session_start_delay: Duration,
     pub hub_version: String,
     pub protocol: String,
     pub permission_audience: PermissionAudience,
@@ -88,6 +100,10 @@ impl GatewayConfig {
             max_replay_frames: 10_000,
             max_replay_bytes: 20 * 1024 * 1024,
             max_replay_spill_bytes: 64 * 1024 * 1024,
+            ready_timeout: Duration::from_secs(2),
+            ws_frame_limit: 500,
+            ws_frame_window: Duration::from_secs(1),
+            session_start_delay: Duration::ZERO,
             hub_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol: "1".to_string(),
             permission_audience: PermissionAudience::Both,
@@ -378,7 +394,10 @@ impl GatewayInner {
             } = event
             {
                 self.runtimes.lock().await.remove(&runtime_id);
-                let path = self.config.replay_dir.join(format!("{runtime_id}.replay.jsonl"));
+                let path = self
+                    .config
+                    .replay_dir
+                    .join(format!("{runtime_id}.replay.jsonl"));
                 tokio::spawn(async move {
                     for _ in 0..6 {
                         match std::fs::remove_file(&path) {
@@ -443,6 +462,7 @@ impl GatewayInner {
                 max_bytes: self.config.max_replay_bytes,
                 max_spill_bytes: self.config.max_replay_spill_bytes,
                 initialize_timeout: self.config.initialize_timeout,
+                session_start_delay: self.config.session_start_delay,
                 hub_version: self.config.hub_version.clone(),
                 audience: self.config.permission_audience,
                 log_methods: self.config.log_acp_methods,
@@ -456,8 +476,24 @@ impl GatewayInner {
                 tracing::warn!(error = %message, "agent initialize failed");
             }
         })?;
-        self.runtimes.lock().await.insert(id, started.entry.clone());
-        let _ = tokio::time::timeout(Duration::from_secs(2), started.ready).await;
+        self.runtimes
+            .lock()
+            .await
+            .insert(id.clone(), started.entry.clone());
+        // F3: the ready gate must actually gate. A timeout (or a session task
+        // that died before its first publish) means this runtime can never
+        // emit frames; stop it and fail the request instead of handing the
+        // client an unready id.
+        match tokio::time::timeout(self.config.ready_timeout, started.ready).await {
+            Ok(Ok(())) => {}
+            _ => {
+                tracing::warn!(runtime = %id, "agent did not become ready; stopping the runtime");
+                let _ = self.stop_runtime(&id, None).await;
+                return Err(GatewayError::Agent(
+                    "agent did not become ready in time".into(),
+                ));
+            }
+        }
         Ok(started.entry.info())
     }
 
@@ -811,6 +847,12 @@ async fn run_stream(
         }
         last = frame.seq;
     }
+    // F4: bound inbound phone frames per connection. Every text frame counts
+    // (including malformed ones), so a flood cannot spin the parse/relay loop.
+    let limiter = crate::remote::RateLimiter::new(
+        state.inner.config.ws_frame_limit,
+        state.inner.config.ws_frame_window,
+    );
     let mut ping = tokio::time::interval(state.inner.config.keepalive);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
@@ -827,6 +869,15 @@ async fn run_stream(
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        if !limiter.check("conn") {
+                            state.inner.audit.record(json!({
+                                "kind": "ws_rate_limited",
+                                "runtimeId": runtime_id,
+                                "device": device
+                            }));
+                            let _ = close_with(&mut sink, 4429, "rate limited").await;
+                            break;
+                        }
                         match serde_json::from_str::<ClientFrame>(&text) {
                             Ok(ClientFrame::Ack { seq }) => {
                                 let _ = entry.cmds.send(runtime::Cmd::Ack(seq)).await;

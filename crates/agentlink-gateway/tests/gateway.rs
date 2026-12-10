@@ -665,15 +665,178 @@ async fn exited_runtime_leaves_the_routing_map_and_its_replay_file() {
     request
         .headers_mut()
         .insert("Authorization", format!("Bearer {TOKEN}").parse().unwrap());
-    assert!(connect_async(request).await.is_err(), "attach to an exited runtime must fail");
+    assert!(
+        connect_async(request).await.is_err(),
+        "attach to an exited runtime must fail"
+    );
 
     // The replay spill file is deleted (the cleanup task retries briefly).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while replay_file.exists() {
-        assert!(tokio::time::Instant::now() < deadline, "replay file was not deleted");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "replay file was not deleted"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     hub.gateway.shutdown().await;
+}
+
+/// A create request must fail with 502 when the session task does not
+/// publish its first state within `ready_timeout`, instead of returning an
+/// unready runtime id (F3). The failed create leaves no routable runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_runtime_fails_when_the_session_task_does_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.keep();
+    let root = dir.join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let fake = FakeAcpAgent::new();
+    let agents: Arc<dyn AgentFactory> = Arc::new(fake.clone());
+    let mut config = GatewayConfig::new(agents, Arc::new(MapAuthenticator::single(TOKEN, DEVICE)));
+    config.local_addr = "127.0.0.1:0".parse().unwrap();
+    config.remote_addr = "127.0.0.1:0".parse().unwrap();
+    config.lan_addr = Some("127.0.0.2:0".parse().unwrap());
+    config.log_dir = dir.join("logs");
+    config.replay_dir = dir.join("replay");
+    config.detached_idle_ttl = Duration::from_secs(3600);
+    config.keepalive = Duration::from_secs(3600);
+    config.auth_timeout = Duration::from_millis(400);
+    config.allowed_roots = Some(vec![root.clone()]);
+    // The session task starts long after the ready gate gives up.
+    config.ready_timeout = Duration::from_millis(50);
+    config.session_start_delay = Duration::from_millis(500);
+    let gateway = Gateway::start(config).await.expect("gateway starts");
+
+    let body = json!({"agentId": "fake", "cwd": root, "mode": "acp"}).to_string();
+    let (status, text) = http(
+        gateway.local_addr(),
+        "POST",
+        "/v1/runtimes",
+        Some(TOKEN),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, 502, "{text}");
+
+    // The failed create must not leave a routable runtime behind (the exit
+    // watcher removes it once the stopped session task exits).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let (_, text) = http(
+            gateway.local_addr(),
+            "GET",
+            "/v1/runtimes",
+            Some(TOKEN),
+            None,
+        )
+        .await;
+        let listed: Value = serde_json::from_str(&text).unwrap();
+        if listed["runtimes"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "runtime leaked: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    gateway.shutdown().await;
+}
+
+/// Inbound phone frames are rate-limited per connection (F4): a burst over
+/// the limit closes the socket with 4429 and is recorded in the audit log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_phone_frames_are_rate_limited_per_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.keep();
+    let root = dir.join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let log_dir = dir.join("logs");
+    let fake = FakeAcpAgent::new();
+    let agents: Arc<dyn AgentFactory> = Arc::new(fake.clone());
+    let mut config = GatewayConfig::new(agents, Arc::new(MapAuthenticator::single(TOKEN, DEVICE)));
+    config.local_addr = "127.0.0.1:0".parse().unwrap();
+    config.remote_addr = "127.0.0.1:0".parse().unwrap();
+    config.lan_addr = Some("127.0.0.2:0".parse().unwrap());
+    config.log_dir = log_dir.clone();
+    config.replay_dir = dir.join("replay");
+    config.detached_idle_ttl = Duration::from_secs(3600);
+    config.keepalive = Duration::from_secs(3600);
+    config.auth_timeout = Duration::from_millis(400);
+    config.allowed_roots = Some(vec![root.clone()]);
+    config.ws_frame_limit = 3;
+    config.ws_frame_window = Duration::from_secs(1);
+    let gateway = Gateway::start(config).await.expect("gateway starts");
+
+    let body = json!({"agentId": "fake", "cwd": root, "mode": "acp"}).to_string();
+    let (status, text) = http(
+        gateway.local_addr(),
+        "POST",
+        "/v1/runtimes",
+        Some(TOKEN),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, 201, "{text}");
+    let id = serde_json::from_str::<Value>(&text).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut request = format!("ws://{}/v1/runtimes/{id}/stream", gateway.local_addr())
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {TOKEN}").parse().unwrap());
+    let (socket, _) = connect_async(request).await.expect("websocket");
+    let (mut sink, mut stream) = socket.split();
+
+    // Send exactly one frame over the three-per-second limit, spaced so each
+    // frame is consumed before the next: when the server closes on the fourth,
+    // nothing is left unread in its buffer (Windows would otherwise RST the
+    // socket and swallow the 4429 close frame).
+    for i in 0..4u32 {
+        let frame = json!({"t":"acp","msg":{"jsonrpc":"2.0","id":i,"method":"session/prompt","params":{"sessionId":"sess_fake","prompt":[]}}});
+        sink.send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let code = loop {
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            stream.next(),
+        )
+        .await
+        {
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                break frame.map(|frame| u16::from(frame.code)).unwrap_or(1005)
+            }
+            Ok(Some(Ok(_))) | Ok(None) => continue,
+            Ok(Some(Err(err))) => panic!("websocket error: {err}"),
+            Err(_) => panic!("timed out waiting for the 4429 close"),
+        }
+    };
+    assert_eq!(code, 4429);
+
+    // The limit trip is audited.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let audit = std::fs::read_to_string(log_dir.join("audit.jsonl")).unwrap_or_default();
+        if audit.contains("ws_rate_limited") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no ws_rate_limited entry: {audit}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    gateway.shutdown().await;
 }
 
 /// Closing the newest socket must not detach or reap the runtime while an

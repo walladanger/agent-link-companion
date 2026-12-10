@@ -118,6 +118,10 @@ pub(crate) struct OpenParams {
     /// spilled records are dropped (F5).
     pub max_spill_bytes: usize,
     pub initialize_timeout: Duration,
+    /// Test seam: delay before the session task publishes its first state.
+    /// Zero in production; tests use it to outlast `ready_timeout` and prove
+    /// that a create request fails instead of returning an unready runtime (F3).
+    pub session_start_delay: Duration,
     pub hub_version: String,
     pub audience: PermissionAudience,
     pub log_methods: bool,
@@ -157,6 +161,7 @@ pub(crate) async fn open_runtime(
         max_frames: params.max_frames,
         max_bytes: params.max_bytes,
         max_spill_bytes: params.max_spill_bytes,
+        session_start_delay: params.session_start_delay,
         audience: params.audience,
         log_methods: params.log_methods,
         audit,
@@ -276,6 +281,7 @@ struct Launch {
     max_frames: usize,
     max_bytes: usize,
     max_spill_bytes: usize,
+    session_start_delay: Duration,
     audience: PermissionAudience,
     log_methods: bool,
     audit: AuditLog,
@@ -343,6 +349,9 @@ fn launch(launch: Launch) -> StartedRuntime {
             log_methods: launch.log_methods,
             exited: false,
         };
+        if !launch.session_start_delay.is_zero() {
+            tokio::time::sleep(launch.session_start_delay).await;
+        }
         session.publish().await;
         let _ = ready_tx.send(());
         session.run().await;

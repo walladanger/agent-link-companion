@@ -53,7 +53,12 @@ struct SpillRec {
 }
 
 impl ReplayBuffer {
-    pub fn open(path: PathBuf, max_frames: usize, max_bytes: usize, max_spill_bytes: usize) -> Self {
+    pub fn open(
+        path: PathBuf,
+        max_frames: usize,
+        max_bytes: usize,
+        max_spill_bytes: usize,
+    ) -> Self {
         Self {
             mem: VecDeque::new(),
             mem_bytes: 0,
@@ -109,7 +114,11 @@ impl ReplayBuffer {
                 self.mem_bytes = self.mem_bytes.saturating_sub(frame.bytes);
             }
         }
-        while let Some(rec) = self.spill_index.get(self.spill_start).filter(|rec| rec.seq <= seq) {
+        while let Some(rec) = self
+            .spill_index
+            .get(self.spill_start)
+            .filter(|rec| rec.seq <= seq)
+        {
             self.spill_bytes = self.spill_bytes.saturating_sub(rec.len as usize);
             self.dead_bytes += rec.len as usize;
             self.spill_start += 1;
@@ -181,20 +190,21 @@ impl ReplayBuffer {
     /// caller then keeps it in memory (which is itself bounded by
     /// `max_frames`/`max_bytes`).
     fn make_spill_room(&mut self, bytes: usize) -> bool {
-        while self.spill_bytes + bytes > self.max_spill_bytes && self.spill_start < self.spill_index.len() {
+        while self.spill_bytes + bytes > self.max_spill_bytes
+            && self.spill_start < self.spill_index.len()
+        {
             let rec = &self.spill_index[self.spill_start];
             self.spill_bytes = self.spill_bytes.saturating_sub(rec.len as usize);
             self.dead_bytes += rec.len as usize;
             self.spill_start += 1;
         }
-        if self.spill_bytes + bytes > self.max_spill_bytes {
-            return false;
-        }
-        true
+        self.spill_bytes + bytes <= self.max_spill_bytes
     }
 
     fn write_spill(&mut self, frame: Stored) -> bool {
-        let len = serde_json::to_vec(&frame.body).map(|v| v.len()).unwrap_or(0);
+        let len = serde_json::to_vec(&frame.body)
+            .map(|v| v.len())
+            .unwrap_or(0);
         if !self.make_spill_room(len + 1) {
             // Over the spill cap: keep the frame in memory instead of growing
             // the file. Memory stays bounded by max_frames/max_bytes.
@@ -310,8 +320,12 @@ mod tests {
     #[test]
     fn replays_in_order_and_ack_trims() {
         let dir = tempfile::tempdir().unwrap();
-        let mut buf =
-            ReplayBuffer::open(dir.path().join("r.jsonl"), 100, 1024 * 1024, 64 * 1024 * 1024);
+        let mut buf = ReplayBuffer::open(
+            dir.path().join("r.jsonl"),
+            100,
+            1024 * 1024,
+            64 * 1024 * 1024,
+        );
         let a = buf.push_acp(json!({"n": 1}));
         let b = buf.push_acp(json!({"n": 2}));
         let c = buf.push_state(json!("ready"));
@@ -374,7 +388,10 @@ mod tests {
         let frames = buf.after(0);
         // The newest frames survive; the oldest spilled ones were dropped.
         assert!(frames.len() >= 3, "newest frames must survive: {frames:?}");
-        assert!(frames.len() < 8, "the cap must drop old spill records: {frames:?}");
+        assert!(
+            frames.len() < 8,
+            "the cap must drop old spill records: {frames:?}"
+        );
         let seqs: Vec<u64> = frames.iter().map(|f| f.seq).collect();
         let mut ordered = seqs.clone();
         ordered.sort_unstable();
@@ -388,8 +405,13 @@ mod tests {
         }
         let frames = buf.after(0);
         assert_eq!(frames.last().unwrap().body["msg"]["n"], 39);
-        let file_len = std::fs::metadata(dir.path().join("cap.jsonl")).map(|m| m.len()).unwrap_or(0);
-        assert!(file_len <= 120 * 2 + 64, "spill file grew to {file_len} bytes");
+        let file_len = std::fs::metadata(dir.path().join("cap.jsonl"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(
+            file_len <= 120 * 2 + 64,
+            "spill file grew to {file_len} bytes"
+        );
     }
 
     #[test]
