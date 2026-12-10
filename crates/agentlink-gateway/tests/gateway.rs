@@ -613,9 +613,12 @@ async fn closing_newest_socket_keeps_runtime_ready_while_older_socket_is_live() 
     let second = connect_stream(hub.gateway.local_addr(), &id, Some(0), Some(TOKEN)).await;
     wait_state(&hub.gateway, &id, RuntimeState::Ready).await;
 
-    // Closing the newest socket must leave the older one attached.
+    // Closing the newest socket must leave the older one attached — and keep
+    // it alive across a full idle-TTL window of reaper ticks. Pre-fix, the
+    // detach flipped the state to Idle at drop time, so the reaper would have
+    // collected this runtime before the assertion below.
     drop(second);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(
         hub.gateway.runtime(&id).await.unwrap().state,
         RuntimeState::Ready,

@@ -18,7 +18,7 @@ cause. "Fixed" means the fix is in this tree and the named test passes.
 | F4 | Phone frames are accepted with no per-connection rate limit | Medium | Open |
 | F5 | Replay buffer spills to disk with no bound on total size | Low | Open |
 | F6 | `session/new` silently reuses one session id per agent | Low | Open |
-| F7 | Supervisor test raced the stderr log writer | Low | Fixed, test made deterministic |
+| F7 | Supervisor redaction test flaked under parallel load (shared scratch dir, see F8) | Low | Fixed, read made defensive |
 | F8 | Supervisor tests could share one scratch dir and delete it out from under a sibling test | Low (test harness) | Fixed, dirs unique per call |
 
 ## F1. A newer socket closing first could mark a live runtime detached (fixed)
@@ -56,9 +56,11 @@ attachment from that set, so a detach only detaches the socket that ended.
 `finish()` clears the set so an exited runtime cannot be revived.
 
 Regression test: `closing_newest_socket_keeps_runtime_ready_while_older_socket_is_live`
-opens two sockets, closes the newest one first, asserts the runtime stays
-`Ready` while the older socket remains attached, then closes the older socket
-and asserts it reaches `Idle` and then `Exited`.
+opens two sockets, closes the newest one first, waits past a full idle-TTL
+window (400 ms against the 250 ms test TTL, several reaper ticks) and asserts
+the runtime stays `Ready` while the older socket remains attached — so the
+reaper genuinely had a chance to collect it — then closes the older socket and
+asserts it reaches `Idle` and then `Exited`.
 
 Verified: `cargo test -p agentlink-gateway` — 63 unit, 15 gateway
 integration (the renamed regression test included), and 33 remote_gateway
@@ -134,17 +136,19 @@ per runtime and wrong for the multi-session case the ACP spec allows.
 Fix direction: decide whether the gateway should key sessions at all, and record
 the decision. Silent passthrough is acceptable only if documented.
 
-## F7. The supervisor redaction test raced the log writer (fixed)
+## F7. The supervisor redaction test flaked under parallel load (fixed)
 
-`stderr_is_redacted_into_the_runtime_log` read the runtime log immediately
-after `wait_for_exit`, but the exit event fires when the *process* dies while
-`spawn_stderr_log` copies and flushes stderr on its own task. Under full
-workspace load the read landed before the write, so the test failed
-intermittently (seen twice in ~6 runs, green in isolation).
+`stderr_is_redacted_into_the_runtime_log` failed intermittently when the full
+suite ran in parallel and passed in isolation. It was originally attributed to
+a race with the stderr log writer, but that explanation is wrong: `start()`
+awaits the logger task (`supervisor.rs:401`) before publishing
+`RuntimeEvent::Exited` (`:474`), so a read after exit cannot land before the
+write. The real cause was F8's shared scratch dir: a sibling test that drew
+the same temp dir deleted it mid-run, taking this test's log file with it.
 
-This is a test bug, not a product bug: the writer is correct, the assertion was
-simply not waiting for it. Fix: `wait_for_log` polls the file for the expected
-content before asserting.
+Fix: `wait_for_log` polls for the expected content instead of reading once —
+kept as defensive hardening even though no writer race exists (note: it now
+silently tolerates a genuine writer-ordering regression rather than failing).
 
 Verified: `cargo test -p agentlink-supervisor` — 3 unit and 9 integration tests passed; 0 doc-tests.
 
