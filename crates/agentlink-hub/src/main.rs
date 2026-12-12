@@ -158,7 +158,8 @@ async fn run(args: Args) -> Result<(), Error> {
     // The remote ingress for tunnels is that same loopback listener.
     // WIRING(agentlink-agents): scan manifests under paths.agents_dir.
     // WIRING(agentlink-supervisor): job-object supervisor.
-    // WIRING(agentlink-pairing): device tokens in the state database.
+    // agentlink-pairing stores device tokens in the state database and serves
+    // pairing, device-list, self-revocation, and event routes on the v1 API.
     // WIRING(agentlink-reach): Tailscale Funnel by default, Cloudflare when found.
     // WIRING(agentlink-health): the health-check table.
     // WIRING(agentlink-windows): firewall, startup task, yellow consoles, backups.

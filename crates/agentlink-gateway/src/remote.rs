@@ -1481,35 +1481,35 @@ pub fn router(state: RemoteState) -> Router {
         .route("/v1/local-ai/telemetry", get(local_ai_telemetry))
         .route("/v1/local-ai/models/unsloth", get(unsloth_models))
         .route(
-            "/v1/local-ai/providers/:provider/models/load",
+            "/v1/local-ai/providers/{provider}/models/load",
             post(provider_load),
         )
         .route(
-            "/v1/local-ai/providers/:provider/models/unload",
+            "/v1/local-ai/providers/{provider}/models/unload",
             post(provider_unload),
         )
         .route(
-            "/v1/local-ai/providers/:provider/models/pull",
+            "/v1/local-ai/providers/{provider}/models/pull",
             post(provider_pull),
         )
         .route(
-            "/v1/local-ai/operations/:op_id/cancel",
+            "/v1/local-ai/operations/{op_id}/cancel",
             post(cancel_operation),
         )
         .route(
-            "/v1/local-ai/agents/:agent_id/model",
+            "/v1/local-ai/agents/{agent_id}/model",
             post(assign_agent_model),
         )
         .route("/v1/agents/opencode/sessions", get(opencode_sessions))
         .route("/v1/agents/opencode/tasks", post(opencode_task))
         .route(
-            "/v1/agents/opencode/tasks/:task_id/cancel",
+            "/v1/agents/opencode/tasks/{task_id}/cancel",
             post(opencode_cancel),
         )
         .route("/v1/agents/openbot/status", get(openbot_status))
         .route("/v1/agents/openbot/tasks", post(openbot_task))
         .route(
-            "/v1/agents/openbot/tasks/:task_id",
+            "/v1/agents/openbot/tasks/{task_id}",
             get(openbot_task_status),
         )
         .route("/v1/mcp", post(mcp_endpoint))
@@ -1519,6 +1519,14 @@ pub fn router(state: RemoteState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .merge(api.layer(middleware::from_fn_with_state(state, authorize)))
+}
+
+/// Add service-owned routes to the remote API, such as device pairing.
+///
+/// The extra routes are merged outside the gateway authorization middleware;
+/// each added route must enforce its own authentication and authorization.
+pub fn router_with_routes(state: RemoteState, routes: Router) -> Router {
+    router(state).merge(routes)
 }
 
 pub async fn serve_loopback(
@@ -1541,6 +1549,16 @@ pub async fn serve_loopback(
 pub async fn serve_loopback_listener(
     listener: TcpListener,
     state: RemoteState,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), GatewayError> {
+    serve_loopback_listener_with_routes(listener, state, Router::new(), shutdown).await
+}
+
+/// Serve the remote API and additional service routes on an already-bound listener.
+pub async fn serve_loopback_listener_with_routes(
+    listener: TcpListener,
+    state: RemoteState,
+    routes: Router,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), GatewayError> {
     if !listener
@@ -1552,12 +1570,15 @@ pub async fn serve_loopback_listener(
             "the v1 API must bind to a loopback address".into(),
         ));
     }
-    let app = router(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown.wait_for(|stop| *stop).await;
-        })
-        .await
-        .map_err(|error| GatewayError::Internal(format!("http server: {error}")))?;
+    let app = router_with_routes(state, routes);
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = shutdown.wait_for(|stop| *stop).await;
+    })
+    .await
+    .map_err(|error| GatewayError::Internal(format!("http server: {error}")))?;
     Ok(())
 }
